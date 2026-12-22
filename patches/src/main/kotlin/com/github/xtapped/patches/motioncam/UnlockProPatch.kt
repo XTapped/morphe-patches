@@ -207,6 +207,45 @@ private val unlockProRawResourcesPatch = rawResourcePatch {
 
         val branchOffset = matches.single() + 20
         byteArrayOf(0x20, 0x00, 0x00, 0x14).copyInto(bytes, branchOffset)
+
+        // Trial rendering limits: ExportToVideo overwrites options.endFrame
+        // with floor(fps * 5.5), and FastVideoEncoder::encode breaks its
+        // frame loop once frame_index * 1000 / fps exceeds 5500 ms.
+        // NOP both so rendering runs to the container's full frame count.
+        val nop = byteArrayOf(0x1f, 0x20, 0x03, 0xd5.toByte())
+
+        val endFramePattern = byteArrayOf(
+            0x00, 0x40, 0x25, 0x1e,
+            0x20, 0x4c, 0x20, 0x1e,
+            0x08, 0x00, 0x38, 0x1e,
+            0xe8.toByte(), 0xb7.toByte(), 0x00, 0xb9.toByte(),
+            0xc8.toByte(), 0x02, 0x40, 0xf9.toByte(),
+            0x08, 0x0d, 0x40, 0xf9.toByte()
+        )
+        val endFrameMatches = bytes.findAll(endFramePattern)
+
+        if (endFrameMatches.size != 1) {
+            throw PatchException("Could not uniquely locate the trial rendering endFrame limit")
+        }
+
+        nop.copyInto(bytes, endFrameMatches.single() + 12)
+
+        val renderLoopPattern = byteArrayOf(
+            0x01, 0x03, 0x27, 0x1e,
+            0x00, 0x18, 0x28, 0x1e,
+            0x00, 0x20, 0x21, 0x1e,
+            0x8c.toByte(), 0x02, 0x00, 0x54,
+            0xe8.toByte(), 0xe7.toByte(), 0x80.toByte(), 0xb9.toByte(),
+            0x94.toByte(), 0x06, 0x00, 0x91.toByte()
+        )
+        val renderLoopMatches = bytes.findAll(renderLoopPattern)
+
+        if (renderLoopMatches.size != 1) {
+            throw PatchException("Could not uniquely locate the trial rendering loop limit")
+        }
+
+        nop.copyInto(bytes, renderLoopMatches.single() + 12)
+
         library.writeBytes(bytes)
 
         mapOf(
@@ -226,7 +265,7 @@ private val unlockProRawResourcesPatch = rawResourcePatch {
 @Suppress("unused")
 val unlockProPatch = bytecodePatch(
     name = "Unlock Pro",
-    description = "Enable unlimited photo exports from captured RAW frames, remove the 5-second video recording limit, enable pro tools, apply patched MotionCam branding, and spoof the installer source as Google Play. Installer source spoofing adapted from Morphe.",
+    description = "Enable unlimited photo exports from captured RAW frames, remove the 5-second video recording and rendering limits, enable pro tools, apply patched MotionCam branding, and spoof the installer source as Google Play. Installer source spoofing adapted from Morphe.",
     default = true
 ) {
     compatibleWith(MOTIONCAM_COMPATIBILITY)
