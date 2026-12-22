@@ -272,12 +272,20 @@ val unlockProPatch = bytecodePatch(
     dependsOn(unlockProResourcesPatch, unlockProRawResourcesPatch)
 
     execute {
+        // The limiter class name differs between the 3308 and 2308 builds
+        // of 5.0.8-trial (Lyd1; vs Leg1;), so instantiate whatever class
+        // the fingerprinted method actually returns instead of hardcoding.
+        val limiterClass = PhotoExportLimiterFingerprint.method.returnType
+        if (!limiterClass.startsWith("L") || !limiterClass.endsWith(";")) {
+            throw PatchException("Unexpected photo export limiter return type: $limiterClass")
+        }
+
         PhotoExportLimiterFingerprint.method.addInstructions(
             0,
             """
-                new-instance v0, Leg1;
+                new-instance v0, $limiterClass
                 const/4 v1, 0x0
-                invoke-direct {v0, p0, v1}, Leg1;-><init>(Landroid/content/Context;Z)V
+                invoke-direct {v0, p0, v1}, ${limiterClass}-><init>(Landroid/content/Context;Z)V
                 return-object v0
             """
         )
