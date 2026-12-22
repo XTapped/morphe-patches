@@ -1,7 +1,7 @@
 {
-  "created_at": "2026-12-22T09:48:54",
-  "description": "## [1.2.0-dev.13](https://github.com/XTapped/morphe-patches/compare/v1.2.0-dev.12...v1.2.0-dev.13) (2026-12-22)\n\n### 🐛 Bug Fixes\n\n* **motioncam:** correct photo export limiter class ([99c01d0](https://github.com/XTapped/morphe-patches/commit/99c01d092bdedbe2b992741f8fedef1c5f7a70e7))\n\n### ✨ New Features\n\n* **motioncam:** remove trial rendering duration limits ([dbb75e0](https://github.com/XTapped/morphe-patches/commit/dbb75e0a7c87812a0574e1c6c3cac2db54d5a519))",
-  "download_url": "https://github.com/XTapped/morphe-patches/releases/download/v1.2.0-dev.13/patches-1.2.0-dev.13.mpp",
+  "created_at": "2026-12-22T10:16:05",
+  "description": "## [1.2.0-dev.14](https://github.com/XTapped/morphe-patches/compare/v1.2.0-dev.13...v1.2.0-dev.14) (2026-12-22)\n\n### 🐛 Bug Fixes\n\n* **motioncam:** instantiate limiter class from fingerprint return type ([57aecdf](https://github.com/XTapped/morphe-patches/commit/57aecdfbe146ed84377a752b1cbae048b37f5176))",
+  "download_url": "https://github.com/XTapped/morphe-patches/releases/download/v1.2.0-dev.14/patches-1.2.0-dev.14.mpp",
   "signature_download_url": "",
-  "version": "1.2.0-dev.13"
+  "version": "1.2.0-dev.14"
 }

@@ -1,3 +1,9 @@
+## [1.2.0-dev.14](https://github.com/XTapped/morphe-patches/compare/v1.2.0-dev.13...v1.2.0-dev.14) (2026-12-22)
+
+### 🐛 Bug Fixes
+
+* **motioncam:** instantiate limiter class from fingerprint return type ([57aecdf](https://github.com/XTapped/morphe-patches/commit/57aecdfbe146ed84377a752b1cbae048b37f5176))
+
 ## [1.2.0-dev.13](https://github.com/XTapped/morphe-patches/compare/v1.2.0-dev.12...v1.2.0-dev.13) (2026-12-22)
 
 ### 🐛 Bug Fixes
