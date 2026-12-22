@@ -275,9 +275,9 @@ val unlockProPatch = bytecodePatch(
         PhotoExportLimiterFingerprint.method.addInstructions(
             0,
             """
-                new-instance v0, Lyd1;
+                new-instance v0, Leg1;
                 const/4 v1, 0x0
-                invoke-direct {v0, p0, v1}, Lyd1;-><init>(Landroid/content/Context;Z)V
+                invoke-direct {v0, p0, v1}, Leg1;-><init>(Landroid/content/Context;Z)V
                 return-object v0
             """
         )
