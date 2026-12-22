@@ -1,3 +1,13 @@
+## [1.2.0-dev.13](https://github.com/XTapped/morphe-patches/compare/v1.2.0-dev.12...v1.2.0-dev.13) (2026-12-22)
+
+### 🐛 Bug Fixes
+
+* **motioncam:** correct photo export limiter class ([99c01d0](https://github.com/XTapped/morphe-patches/commit/99c01d092bdedbe2b992741f8fedef1c5f7a70e7))
+
+### ✨ New Features
+
+* **motioncam:** remove trial rendering duration limits ([dbb75e0](https://github.com/XTapped/morphe-patches/commit/dbb75e0a7c87812a0574e1c6c3cac2db54d5a519))
+
 ## [1.2.0-dev.12](https://github.com/XTapped/morphe-patches/compare/v1.2.0-dev.11...v1.2.0-dev.12) (2026-08-30)
 
 ### 🐛 Bug Fixes
