@@ -132,6 +132,31 @@ final class StickerUtil {
         }
     }
 
+    /**
+     * Disposable-cache variant of {@link #writeAtomic} without an fsync per entry. Readers reject
+     * incomplete or corrupt cache entries, which then simply get regenerated.
+     */
+    static void writeAtomicFast(File target, byte[] data) throws IOException {
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory()) {
+            throw new IOException("could not create directory");
+        }
+        File temp = new File(parent, "." + target.getName() + ".tmp-" + randomHex(6));
+        boolean renamed = false;
+        try {
+            writeFileFast(temp, data);
+            if (!renameAtomic(temp, target)) {
+                throw new IOException("could not replace " + target.getName());
+            }
+            renamed = true;
+        } finally {
+            if (!renamed) {
+                //noinspection ResultOfMethodCallIgnored
+                temp.delete();
+            }
+        }
+    }
+
     static boolean renameAtomic(File source, File target) {
         try {
             Os.rename(source.getAbsolutePath(), target.getAbsolutePath());

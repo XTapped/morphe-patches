@@ -29,6 +29,8 @@ final class StickerStore {
     private static final String INDEX_NAME = "index.json";
     private static final String GENERATIONS_DIR = "generations";
     private static final String SNAPSHOTS_DIR = "snapshots";
+    private static final String CACHE_DIR = "cache";
+    private static final String CACHE_KEY_PREFIX = "tiktok-stickers-cache-v1\n";
     private static final String MANIFEST_NAME = "manifest.json";
     private static final int VERSION = 1;
 
@@ -163,6 +165,69 @@ final class StickerStore {
 
     static File snapshotsDir(Context context) {
         return new File(root(context), SNAPSHOTS_DIR);
+    }
+
+    static File cacheDir(Context context, String accountScope) throws IOException {
+        if (accountScope == null || !SAFE_ID.matcher(accountScope).matches()) {
+            throw new IOException("bad account scope");
+        }
+        return new File(new File(root(context), CACHE_DIR), accountScope);
+    }
+
+    static File cacheStickerFile(File cacheDir, String identity) {
+        String key = StickerUtil.sha256Hex(CACHE_KEY_PREFIX + (identity == null ? "" : identity));
+        return new File(cacheDir, key + ".webp");
+    }
+
+    static File cacheStickerFile(Context context, String accountScope, String identity) throws IOException {
+        return cacheStickerFile(cacheDir(context, accountScope), identity);
+    }
+
+    /** Returns previously converted, validated WebP bytes, or null if this entry is unusable. */
+    static byte[] readCachedSticker(File file) {
+        if (file == null || !file.isFile()) return null;
+        try {
+            long length = file.length();
+            if (length <= 0 || length > StickerContract.MAX_ANIMATED_WEBP_BYTES) return null;
+            byte[] data = StickerUtil.readFile(file, StickerContract.MAX_ANIMATED_WEBP_BYTES);
+            if (data.length == 0 || !WebpWriter.check(data).ok()) return null;
+            return data;
+        } catch (Throwable error) {
+            return null;
+        }
+    }
+
+    static void writeCachedSticker(File file, byte[] data) throws IOException {
+        if (file == null || data == null || data.length == 0
+                || data.length > StickerContract.MAX_ANIMATED_WEBP_BYTES
+                || !WebpWriter.check(data).ok()) {
+            throw new IOException("invalid cached sticker");
+        }
+        StickerUtil.writeAtomicFast(file, data);
+    }
+
+    /** Deletes cache entries for stickers that are no longer in the current saved set. */
+    static void pruneCache(File cacheDir, Set<String> activeFiles) {
+        if (cacheDir == null || activeFiles == null) return;
+        try {
+            File[] children = cacheDir.listFiles();
+            if (children == null) return;
+            for (File child : children) {
+                if (!child.isFile()) continue;
+                String name = child.getName();
+                if (name.endsWith(".webp")) {
+                    if (!activeFiles.contains(name)) {
+                        //noinspection ResultOfMethodCallIgnored
+                        child.delete();
+                    }
+                } else if (name.startsWith(".") && name.contains(".tmp-")) {
+                    //noinspection ResultOfMethodCallIgnored
+                    child.delete();
+                }
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "Unable to prune sticker cache: " + error.getClass().getSimpleName());
+        }
     }
 
     static synchronized Index loadOrCreateIndex(Context context) throws IOException {

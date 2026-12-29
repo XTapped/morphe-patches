@@ -9,9 +9,11 @@ import java.io.File;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -123,6 +125,7 @@ final class StickerTransferCoordinator {
             if (counts == null) {
                 throw new StickerException("You need at least 3 saved stickers to make a sticker pack.");
             }
+            final File cacheDir = StickerStore.cacheDir(app, accountScope);
             staging = StickerStore.newStagingDir(app);
             workDir = new File(app.getCacheDir(), "morphe_stickers_work_" + StickerUtil.randomHex(6));
             if (!workDir.mkdirs() && !workDir.isDirectory()) {
@@ -131,6 +134,13 @@ final class StickerTransferCoordinator {
             final File stagingDir = staging;
             final File workDirFinal = workDir;
             final int total = favorites.size();
+            final File[] cacheFiles = new File[total];
+            final Set<String> activeCacheFiles = new HashSet<>();
+            for (int i = 0; i < total; i++) {
+                File cacheFile = StickerStore.cacheStickerFile(cacheDir, favorites.get(i).identity());
+                cacheFiles[i] = cacheFile;
+                activeCacheFiles.add(cacheFile.getName());
+            }
             final int[] packForIndex = new int[total];
             final int[] stickerForIndex = new int[total];
             final int[] packOffsets = new int[counts.length];
@@ -151,6 +161,9 @@ final class StickerTransferCoordinator {
             final AtomicLong fetchMillis = new AtomicLong(0);
             final AtomicLong convertMillis = new AtomicLong(0);
             final AtomicLong writeMillis = new AtomicLong(0);
+            final AtomicInteger cacheHits = new AtomicInteger(0);
+            final AtomicInteger cacheMisses = new AtomicInteger(0);
+            final AtomicLong cacheReadMillis = new AtomicLong(0);
             final Map<String, long[]> pathStats = new HashMap<>();
             final AtomicReference<Throwable> taskFailure = new AtomicReference<>();
             final long preparationStart = SystemClock.elapsedRealtime();
@@ -174,36 +187,55 @@ final class StickerTransferCoordinator {
                                 throw new StickerFatalException("TikTok account changed. Try again.");
                             }
                             StickerRepository.Favorite favorite = favorites.get(favoriteIndex);
-                            long fetchStart = SystemClock.elapsedRealtime();
-                            byte[] input = StickerImageLoader.fetch(app, favorite.urls,
-                                    favorite.stickerType, cancellation);
-                            fetchMillis.addAndGet(SystemClock.elapsedRealtime() - fetchStart);
+                            File cacheFile = cacheFiles[favoriteIndex];
+                            long cacheStart = SystemClock.elapsedRealtime();
+                            byte[] cached = StickerStore.readCachedSticker(cacheFile);
+                            cacheReadMillis.addAndGet(SystemClock.elapsedRealtime() - cacheStart);
                             cancellation.throwIfCancelled();
                             if (taskFailure.get() != null) return;
-                            boolean acquired = false;
                             StickerConverter.Converted converted;
-                            try {
-                                convertGate.acquire();
-                                acquired = true;
+                            long convertDuration = 0L;
+                            if (cached != null) {
+                                cacheHits.incrementAndGet();
+                                converted = new StickerConverter.Converted(cached, "webp", "cache-hit");
+                            } else {
+                                cacheMisses.incrementAndGet();
+                                long fetchStart = SystemClock.elapsedRealtime();
+                                byte[] input = StickerImageLoader.fetch(app, favorite.urls,
+                                        favorite.stickerType, cancellation);
+                                fetchMillis.addAndGet(SystemClock.elapsedRealtime() - fetchStart);
                                 cancellation.throwIfCancelled();
-                                long convertStart = SystemClock.elapsedRealtime();
-                                converted = StickerConverter.convert(input, workDirFinal, cancellation);
-                                long convertDuration = SystemClock.elapsedRealtime() - convertStart;
-                                convertMillis.addAndGet(convertDuration);
-                                synchronized (pathStats) {
-                                    long[] stats = pathStats.get(converted.path);
-                                    if (stats == null) {
-                                        stats = new long[2];
-                                        pathStats.put(converted.path, stats);
-                                    }
-                                    stats[0] += convertDuration;
-                                    stats[1]++;
+                                if (taskFailure.get() != null) return;
+                                boolean acquired = false;
+                                try {
+                                    convertGate.acquire();
+                                    acquired = true;
+                                    cancellation.throwIfCancelled();
+                                    long convertStart = SystemClock.elapsedRealtime();
+                                    converted = StickerConverter.convert(input, workDirFinal, cancellation);
+                                    convertDuration = SystemClock.elapsedRealtime() - convertStart;
+                                    convertMillis.addAndGet(convertDuration);
+                                } catch (InterruptedException interruptedTask) {
+                                    Thread.currentThread().interrupt();
+                                    throw new StickerCancelledException();
+                                } finally {
+                                    if (acquired) convertGate.release();
                                 }
-                            } catch (InterruptedException interruptedTask) {
-                                Thread.currentThread().interrupt();
-                                throw new StickerCancelledException();
-                            } finally {
-                                if (acquired) convertGate.release();
+                                try {
+                                    StickerStore.writeCachedSticker(cacheFile, converted.webp);
+                                } catch (java.io.IOException ignored) {
+                                    // Cache persistence is best-effort; this generation still gets
+                                    // the freshly converted sticker.
+                                }
+                            }
+                            synchronized (pathStats) {
+                                long[] stats = pathStats.get(converted.path);
+                                if (stats == null) {
+                                    stats = new long[2];
+                                    pathStats.put(converted.path, stats);
+                                }
+                                stats[0] += convertDuration;
+                                stats[1]++;
                             }
                             cancellation.throwIfCancelled();
                             if (taskFailure.get() != null) return;
@@ -302,6 +334,7 @@ final class StickerTransferCoordinator {
             }
             StickerStore.publish(app, staging, generation);
             published = true;
+            StickerStore.pruneCache(cacheDir, activeCacheFiles);
             summaries = StickerStore.summaries(generation);
             long finishedAt = SystemClock.elapsedRealtime();
             StringBuilder pathSummary = new StringBuilder();
@@ -315,8 +348,10 @@ final class StickerTransferCoordinator {
                     + (finishedAt - preparationStart) + " ms prep, "
                     + (finishedAt - runStartedAt) + " ms total (sum fetch "
                     + fetchMillis.get() + " ms, convert " + convertMillis.get()
-                    + " ms, write " + writeMillis.get() + " ms;" + pathSummary
-                    + ";" + StickerConverter.drainPhaseSummary() + ")");
+                    + " ms, write " + writeMillis.get() + " ms, cache hits "
+                    + cacheHits.get() + " misses " + cacheMisses.get()
+                    + " read " + cacheReadMillis.get() + " ms;"
+                    + pathSummary + ";" + StickerConverter.drainPhaseSummary() + ")");
         } catch (StickerCancelledException cancelledError) {
             cancelled = true;
         } catch (StickerException error) {
