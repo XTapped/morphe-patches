@@ -2,15 +2,26 @@ package app.morphe.extension.tiktok.stickers;
 
 import android.app.Activity;
 import android.content.Context;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.File;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Coordinates sticker discovery, conversion, publication, and WhatsApp confirmation. */
 final class StickerTransferCoordinator {
@@ -77,6 +88,7 @@ final class StickerTransferCoordinator {
     }
 
     private static void run(Context app, Job job) {
+        final long runStartedAt = SystemClock.elapsedRealtime();
         StickerCancellation cancellation = job.cancellation;
         File staging = null;
         File workDir = null;
@@ -116,39 +128,158 @@ final class StickerTransferCoordinator {
             if (!workDir.mkdirs() && !workDir.isDirectory()) {
                 throw new StickerException("Could not prepare sticker packs.");
             }
+            final File stagingDir = staging;
+            final File workDirFinal = workDir;
+            final int total = favorites.size();
+            final int[] packForIndex = new int[total];
+            final int[] stickerForIndex = new int[total];
+            final int[] packOffsets = new int[counts.length];
+            int offset = 0;
+            for (int packIndex = 0; packIndex < counts.length; packIndex++) {
+                packOffsets[packIndex] = offset;
+                for (int stickerIndex = 0; stickerIndex < counts[packIndex]; stickerIndex++) {
+                    packForIndex[offset] = packIndex;
+                    stickerForIndex[offset] = stickerIndex;
+                    offset++;
+                }
+            }
+            final StickerStore.StickerRow[] rowsByIndex = new StickerStore.StickerRow[total];
+            final String[] trayFiles = new String[counts.length];
+            final Semaphore convertGate = new Semaphore(
+                    Math.max(2, Math.min(9, Runtime.getRuntime().availableProcessors())));
+            final AtomicInteger completed = new AtomicInteger(0);
+            final AtomicLong fetchMillis = new AtomicLong(0);
+            final AtomicLong convertMillis = new AtomicLong(0);
+            final AtomicLong writeMillis = new AtomicLong(0);
+            final Map<String, long[]> pathStats = new HashMap<>();
+            final AtomicReference<Throwable> taskFailure = new AtomicReference<>();
+            final long preparationStart = SystemClock.elapsedRealtime();
+            final ExecutorService tasks = Executors.newFixedThreadPool(
+                    Math.min(24, Math.max(4, total)), task -> {
+                        Thread thread = new Thread(task, "morphe-stickers-io");
+                        thread.setDaemon(true);
+                        return thread;
+                    });
+            List<Future<?>> futures = new ArrayList<>(total);
+            boolean interrupted = false;
+            try {
+                for (int stickerIndex = 0; stickerIndex < total; stickerIndex++) {
+                    final int favoriteIndex = stickerIndex;
+                    futures.add(tasks.submit(() -> {
+                        try {
+                            if (taskFailure.get() != null) return;
+                            cancellation.throwIfCancelled();
+                            String nowUid = StickerAccount.currentUid();
+                            if (nowUid == null || !nowUid.equals(uid)) {
+                                throw new StickerFatalException("TikTok account changed. Try again.");
+                            }
+                            StickerRepository.Favorite favorite = favorites.get(favoriteIndex);
+                            long fetchStart = SystemClock.elapsedRealtime();
+                            byte[] input = StickerImageLoader.fetch(app, favorite.urls,
+                                    favorite.stickerType, cancellation);
+                            fetchMillis.addAndGet(SystemClock.elapsedRealtime() - fetchStart);
+                            cancellation.throwIfCancelled();
+                            if (taskFailure.get() != null) return;
+                            boolean acquired = false;
+                            StickerConverter.Converted converted;
+                            try {
+                                convertGate.acquire();
+                                acquired = true;
+                                cancellation.throwIfCancelled();
+                                long convertStart = SystemClock.elapsedRealtime();
+                                converted = StickerConverter.convert(input, workDirFinal, cancellation);
+                                long convertDuration = SystemClock.elapsedRealtime() - convertStart;
+                                convertMillis.addAndGet(convertDuration);
+                                synchronized (pathStats) {
+                                    long[] stats = pathStats.get(converted.path);
+                                    if (stats == null) {
+                                        stats = new long[2];
+                                        pathStats.put(converted.path, stats);
+                                    }
+                                    stats[0] += convertDuration;
+                                    stats[1]++;
+                                }
+                            } catch (InterruptedException interruptedTask) {
+                                Thread.currentThread().interrupt();
+                                throw new StickerCancelledException();
+                            } finally {
+                                if (acquired) convertGate.release();
+                            }
+                            cancellation.throwIfCancelled();
+                            if (taskFailure.get() != null) return;
+                            int packIndex = packForIndex[favoriteIndex];
+                            int indexInPack = stickerForIndex[favoriteIndex];
+                            long writeStart = SystemClock.elapsedRealtime();
+                            String contentHash = StickerUtil.hex(StickerUtil.sha256(converted.webp), 0, 8);
+                            String fileName = String.format(Locale.US, "p%02d_s%02d_%s.webp",
+                                    packIndex + 1, indexInPack + 1, contentHash);
+                            StickerUtil.writeFileFast(new File(stagingDir, fileName), converted.webp);
+                            if (indexInPack == 0) {
+                                byte[] tray = StickerConverter.makeTray(converted.webp);
+                                String trayHash = StickerUtil.hex(StickerUtil.sha256(tray), 0, 8);
+                                String trayFile = String.format(Locale.US, "p%02d_tray_%s.png",
+                                        packIndex + 1, trayHash);
+                                StickerUtil.writeFileFast(new File(stagingDir, trayFile), tray);
+                                trayFiles[packIndex] = trayFile;
+                            }
+                            rowsByIndex[favoriteIndex] = new StickerStore.StickerRow(
+                                    fileName, favorite.emoji, favorite.title);
+                            writeMillis.addAndGet(SystemClock.elapsedRealtime() - writeStart);
+                            int finished = completed.incrementAndGet();
+                            postProgress(job, "Preparing sticker " + finished
+                                    + " of " + total + "\u2026");
+                        } catch (StickerCancelledException ignored) {
+                            // User cancel, account change, or a sibling task failure.
+                        } catch (Throwable error) {
+                            if (taskFailure.compareAndSet(null, error)) {
+                                cancellation.cancel();
+                            }
+                        }
+                    }));
+                }
+                for (Future<?> future : futures) {
+                    try {
+                        future.get();
+                    } catch (InterruptedException interruptedMain) {
+                        interrupted = true;
+                        cancellation.cancel();
+                        break;
+                    } catch (CancellationException ignored) {
+                        // Cancelled with the rest of the batch.
+                    } catch (ExecutionException failedTask) {
+                        Throwable cause = failedTask.getCause();
+                        if (cause != null) taskFailure.compareAndSet(null, cause);
+                        cancellation.cancel();
+                    }
+                }
+            } finally {
+                tasks.shutdownNow();
+                try {
+                    tasks.awaitTermination(5, TimeUnit.SECONDS);
+                } catch (InterruptedException interruptedCleanup) {
+                    interrupted = true;
+                    cancellation.cancel();
+                }
+                if (interrupted) Thread.currentThread().interrupt();
+            }
+            Throwable failure = taskFailure.get();
+            if (failure != null) {
+                if (failure instanceof StickerException) throw (StickerException) failure;
+                if (failure instanceof Exception) throw (Exception) failure;
+                throw new StickerException("Could not prepare sticker packs.", failure);
+            }
+            cancellation.throwIfCancelled();
+
             List<StickerStore.Pack> packs = new ArrayList<>();
-            int favoriteIndex = 0;
-            int total = favorites.size();
             for (int packIndex = 0; packIndex < counts.length; packIndex++) {
                 int count = counts[packIndex];
-                List<StickerStore.StickerRow> rows = new ArrayList<>();
-                String trayFile = null;
-                for (int stickerIndex = 0; stickerIndex < count; stickerIndex++, favoriteIndex++) {
-                    cancellation.throwIfCancelled();
-                    String nowUid = StickerAccount.currentUid();
-                    if (nowUid == null || !nowUid.equals(uid)) {
-                        throw new StickerFatalException("TikTok account changed. Try again.");
-                    }
-                    postProgress(job, "Preparing sticker " + (favoriteIndex + 1) + " of " + total + "\u2026");
-                    StickerRepository.Favorite favorite = favorites.get(favoriteIndex);
-                    byte[] input = StickerImageLoader.fetch(app, favorite.urls,
-                            favorite.stickerType, cancellation);
-                    cancellation.throwIfCancelled();
-                    StickerConverter.Converted converted = StickerConverter.convert(input, workDir, cancellation);
-                    cancellation.throwIfCancelled();
-                    String contentHash = StickerUtil.hex(StickerUtil.sha256(converted.webp), 0, 8);
-                    String fileName = String.format(Locale.US, "p%02d_s%02d_%s.webp",
-                            packIndex + 1, stickerIndex + 1, contentHash);
-                    StickerUtil.writeFile(new File(staging, fileName), converted.webp);
-                    if (stickerIndex == 0) {
-                        byte[] tray = StickerConverter.makeTray(converted.webp);
-                        String trayHash = StickerUtil.hex(StickerUtil.sha256(tray), 0, 8);
-                        trayFile = String.format(Locale.US, "p%02d_tray_%s.png",
-                                packIndex + 1, trayHash);
-                        StickerUtil.writeFile(new File(staging, trayFile), tray);
-                    }
-                    rows.add(new StickerStore.StickerRow(fileName, favorite.emoji, favorite.title));
+                List<StickerStore.StickerRow> rows = new ArrayList<>(count);
+                for (int stickerIndex = 0; stickerIndex < count; stickerIndex++) {
+                    StickerStore.StickerRow row = rowsByIndex[packOffsets[packIndex] + stickerIndex];
+                    if (row == null) throw new StickerException("Could not prepare sticker packs.");
+                    rows.add(row);
                 }
+                String trayFile = trayFiles[packIndex];
                 if (trayFile == null) throw new StickerException("Could not prepare sticker packs.");
                 String packId = StickerContract.packId(index.salt, uid, packIndex);
                 String packName = StickerContract.PACK_NAME_PREFIX + (packIndex + 1);
@@ -172,6 +303,20 @@ final class StickerTransferCoordinator {
             StickerStore.publish(app, staging, generation);
             published = true;
             summaries = StickerStore.summaries(generation);
+            long finishedAt = SystemClock.elapsedRealtime();
+            StringBuilder pathSummary = new StringBuilder();
+            synchronized (pathStats) {
+                for (Map.Entry<String, long[]> entry : pathStats.entrySet()) {
+                    pathSummary.append(' ').append(entry.getKey()).append('=')
+                            .append(entry.getValue()[0]).append("ms/").append(entry.getValue()[1]);
+                }
+            }
+            Log.i(TAG, "Prepared " + total + " stickers in "
+                    + (finishedAt - preparationStart) + " ms prep, "
+                    + (finishedAt - runStartedAt) + " ms total (sum fetch "
+                    + fetchMillis.get() + " ms, convert " + convertMillis.get()
+                    + " ms, write " + writeMillis.get() + " ms;" + pathSummary
+                    + ";" + StickerConverter.drainPhaseSummary() + ")");
         } catch (StickerCancelledException cancelledError) {
             cancelled = true;
         } catch (StickerException error) {

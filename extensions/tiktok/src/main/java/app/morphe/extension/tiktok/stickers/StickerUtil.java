@@ -82,13 +82,26 @@ final class StickerUtil {
     }
 
     static void writeFile(File file, byte[] data) throws IOException {
+        writeFile(file, data, true);
+    }
+
+    /**
+     * Writes a staged asset without an fsync per file. Staging assets are only published after
+     * the manifest and root index are durably replaced; syncing every sticker made batch
+     * preparation needlessly slow on flash storage.
+     */
+    static void writeFileFast(File file, byte[] data) throws IOException {
+        writeFile(file, data, false);
+    }
+
+    private static void writeFile(File file, byte[] data, boolean sync) throws IOException {
         File parent = file.getParentFile();
         if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory()) {
             throw new IOException("could not create directory");
         }
         try (FileOutputStream out = new FileOutputStream(file)) {
             out.write(data);
-            out.getFD().sync();
+            if (sync) out.getFD().sync();
         }
     }
 

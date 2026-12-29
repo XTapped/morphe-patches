@@ -8,6 +8,7 @@ import android.graphics.Paint;
 import android.graphics.RectF;
 import android.media.MediaMetadataRetriever;
 import android.os.Build;
+import android.os.SystemClock;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -37,27 +38,84 @@ final class StickerConverter {
     static final int MAX_VIDEO_FRAMES = 30;
     static final int STILL_FRAME_MS = 3_000;
 
-    private static final int[] STATIC_QUALITIES = {92, 85, 78, 70, 62, 54, 46, 38, 30, 22, 15, 10, 5, 1};
-    private static final int[] LADDER_QUALITY = {85, 75, 65, 55, 45, 35, 25, 55, 42, 30, 42, 30, 20, 30, 20, 12, 15, 8};
+    private static final int[] STATIC_QUALITIES = {80, 72, 64, 56, 48, 40, 32, 24, 16, 10, 1};
+    private static final int ANIM_QUALITY = 65;
+    private static final int MAX_KEPT_FRAMES = 8;
+    private static final int[] LADDER_QUALITY = {65, 58, 50, 42, 35, 28, 20, 58, 48, 38, 48, 38, 28, 38, 28, 18, 20, 12};
     private static final int[] LADDER_EVERY = {1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 6, 6, 8};
     private static final Paint FIT_PAINT = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private static final Object PHASE_LOCK = new Object();
+    private static final java.util.Map<String, long[]> PHASES = new java.util.HashMap<>();
 
     private StickerConverter() {}
+
+    static void addPhase(String name, long elapsedMs) {
+        if (elapsedMs < 0) return;
+        synchronized (PHASE_LOCK) {
+            long[] value = PHASES.get(name);
+            if (value == null) {
+                value = new long[2];
+                PHASES.put(name, value);
+            }
+            value[0] += elapsedMs;
+            value[1]++;
+        }
+    }
+
+    static String drainPhaseSummary() {
+        synchronized (PHASE_LOCK) {
+            StringBuilder out = new StringBuilder();
+            for (java.util.Map.Entry<String, long[]> entry : PHASES.entrySet()) {
+                out.append(' ').append(entry.getKey()).append('=')
+                        .append(entry.getValue()[0]).append("ms/").append(entry.getValue()[1]);
+            }
+            PHASES.clear();
+            return out.toString();
+        }
+    }
 
     static final class Converted {
         final byte[] webp;
         final String format;
+        final String path;
 
-        Converted(byte[] webp, String format) {
+        Converted(byte[] webp, String format, String path) {
             this.webp = webp;
             this.format = format;
+            this.path = path;
         }
     }
 
     private static final class StopPass extends RuntimeException {}
 
     private interface FrameConsumer {
+        /** Receives a source-resolution frame; the consumer fits it only when it is kept. */
         void onFrame(Bitmap frame, int durationMs) throws Exception;
+    }
+
+    /** Reuses one 512 px canvas while fitting kept source frames instead of allocating per frame. */
+    private static final class FitBuffer {
+        Bitmap bitmap;
+        Canvas canvas;
+
+        Bitmap fit(Bitmap source) {
+            if (source.getWidth() == SIDE && source.getHeight() == SIDE) return source;
+            if (bitmap == null) {
+                bitmap = Bitmap.createBitmap(SIDE, SIDE, Bitmap.Config.ARGB_8888);
+                canvas = new Canvas(bitmap);
+            }
+            bitmap.eraseColor(Color.TRANSPARENT);
+            drawFitted(canvas, bitmap, source);
+            return bitmap;
+        }
+
+        void recycle() {
+            if (bitmap != null) {
+                bitmap.recycle();
+                bitmap = null;
+            }
+            canvas = null;
+        }
     }
 
     private interface FrameSource {
@@ -67,28 +125,47 @@ final class StickerConverter {
 
     /** Converts one input file to a validated animated 512 x 512 WebP. */
     static Converted convert(byte[] input, File workDir, StickerCancellation cancellation) throws Exception {
+        long started = SystemClock.elapsedRealtime();
+        try {
+            return convertInternal(input, workDir, cancellation);
+        } finally {
+            addPhase("all", SystemClock.elapsedRealtime() - started);
+        }
+    }
+
+    private static Converted convertInternal(byte[] input, File workDir, StickerCancellation cancellation)
+            throws Exception {
         cancellation.throwIfCancelled();
         if (input == null || input.length == 0) throw new StickerException("Sticker image is empty.");
         if (input.length > MAX_INPUT_BYTES) throw new StickerException("Sticker image is too large.");
 
         if (isWebp(input)) {
             if (WebpFrames.isAnimated(input)) {
-                return new Converted(convertAnimatedWebp(input, cancellation), "webp");
+                return convertAnimatedWebp(input, cancellation);
             }
-            return new Converted(convertStill(decodeStatic(input), cancellation), "webp");
+            // A 512 px still WebP already carries a complete compressed image chunk. Wrapping
+            // that chunk directly avoids a decode/encode round trip for the common sticker case.
+            long wrapStart = SystemClock.elapsedRealtime();
+            byte[] wrapped = tryWrapStillWebp(input, cancellation);
+            addPhase("still-wrap", SystemClock.elapsedRealtime() - wrapStart);
+            if (wrapped != null) return new Converted(wrapped, "webp", "still-webp-wrap");
+            long decodeStart = SystemClock.elapsedRealtime();
+            Bitmap source = decodeStatic(input);
+            addPhase("still-decode", SystemClock.elapsedRealtime() - decodeStart);
+            return new Converted(convertStill(source, cancellation), "webp", "still-webp");
         }
         if (isPng(input)) {
             if (isApng(input)) throw new StickerException("Animated PNG stickers aren't supported.");
-            return new Converted(convertStill(decodeStatic(input), cancellation), "png");
+            return new Converted(convertStill(decodeStatic(input), cancellation), "png", "still-png");
         }
         if (isJpeg(input)) {
-            return new Converted(convertStill(decodeStatic(input), cancellation), "jpeg");
+            return new Converted(convertStill(decodeStatic(input), cancellation), "jpeg", "still-jpeg");
         }
         if (isGif(input)) {
-            return new Converted(convertGif(input, cancellation), "gif");
+            return new Converted(convertGif(input, cancellation), "gif", "gif");
         }
         if (isVideo(input)) {
-            return new Converted(convertVideo(input, workDir, cancellation), "video");
+            return new Converted(convertVideo(input, workDir, cancellation), "video", "video");
         }
         throw new StickerException("This sticker format isn't supported.");
     }
@@ -168,22 +245,68 @@ final class StickerConverter {
     private static Bitmap fitToCanvas(Bitmap source) {
         Bitmap frame = Bitmap.createBitmap(SIDE, SIDE, Bitmap.Config.ARGB_8888);
         frame.eraseColor(Color.TRANSPARENT);
-        if (source == null) return frame;
+        if (source != null) drawFitted(new Canvas(frame), frame, source);
+        return frame;
+    }
+
+    private static void drawFitted(Canvas canvas, Bitmap frame, Bitmap source) {
         float scale = Math.min(SIDE / (float) source.getWidth(), SIDE / (float) source.getHeight());
         float dw = Math.max(1f, source.getWidth() * scale);
         float dh = Math.max(1f, source.getHeight() * scale);
-        float left = (SIDE - dw) / 2f;
-        float top = (SIDE - dh) / 2f;
-        Canvas canvas = new Canvas(frame);
+        float left = (frame.getWidth() - dw) / 2f;
+        float top = (frame.getHeight() - dh) / 2f;
         canvas.drawBitmap(source, null, new RectF(left, top, left + dw, top + dh), FIT_PAINT);
-        return frame;
+    }
+
+    private static byte[] tryWrapStillWebp(byte[] input, StickerCancellation cancellation)
+            throws StickerCancelledException {
+        try {
+            int[] size = WebpWriter.stillSize(input);
+            if (size == null) {
+                addPhase("wrapfail-nosize", 0);
+                return null;
+            }
+            if (size[0] != SIDE || size[1] != SIDE) {
+                addPhase("wrapfail-dim-" + size[0] + "x" + size[1], 0);
+                return null;
+            }
+            byte[] data = WebpWriter.frameData(input);
+            if (data == null || data.length == 0) {
+                addPhase("wrapfail-data", 0);
+                return null;
+            }
+            List<WebpWriter.Frame> frames = Arrays.asList(
+                    new WebpWriter.Frame(data, STILL_FRAME_MS),
+                    new WebpWriter.Frame(data, STILL_FRAME_MS));
+            if (WebpWriter.assembledSize(frames) > StickerContract.MAX_ANIMATED_WEBP_BYTES) {
+                addPhase("wrapfail-big", 0);
+                return null;
+            }
+            byte[] out = WebpWriter.assemble(SIDE, SIDE, frames, null);
+            if (out.length > StickerContract.MAX_ANIMATED_WEBP_BYTES) {
+                addPhase("wrapfail-outbig", 0);
+                return null;
+            }
+            long validateStart = SystemClock.elapsedRealtime();
+            validateDuplicateFrames(out, cancellation);
+            addPhase("still-wrap-validate", SystemClock.elapsedRealtime() - validateStart);
+            addPhase("wrap-ok", 0);
+            return out;
+        } catch (StickerCancelledException cancelled) {
+            throw cancelled;
+        } catch (Throwable unavailable) {
+            addPhase("wrapfail-" + unavailable.getClass().getSimpleName(), 0);
+            return null;
+        }
     }
 
     private static byte[] convertStill(Bitmap frame, StickerCancellation cancellation) throws Exception {
         try {
             for (int quality : STATIC_QUALITIES) {
                 cancellation.throwIfCancelled();
+                long encodeStart = SystemClock.elapsedRealtime();
                 byte[] still = encodeWebp(frame, quality);
+                addPhase("still-encode", SystemClock.elapsedRealtime() - encodeStart);
                 byte[] data = WebpWriter.frameData(still);
                 if (data == null) continue;
                 WebpWriter.Frame a = new WebpWriter.Frame(data, STILL_FRAME_MS);
@@ -192,7 +315,9 @@ final class StickerConverter {
                 if (WebpWriter.assembledSize(frames) > StickerContract.MAX_ANIMATED_WEBP_BYTES) continue;
                 byte[] out = WebpWriter.assemble(SIDE, SIDE, frames, null);
                 if (out.length > StickerContract.MAX_ANIMATED_WEBP_BYTES) continue;
-                validateOutput(out, cancellation);
+                long validateStart = SystemClock.elapsedRealtime();
+                validateDuplicateFrames(out, cancellation);
+                addPhase("still-validate", SystemClock.elapsedRealtime() - validateStart);
                 return out;
             }
             throw new StickerException("Could not convert sticker image.");
@@ -213,24 +338,47 @@ final class StickerConverter {
 
     // ---- animated WebP ----
 
-    private static byte[] convertAnimatedWebp(byte[] input, StickerCancellation cancellation) throws Exception {
+    private static Converted convertAnimatedWebp(byte[] input, StickerCancellation cancellation)
+            throws Exception {
         WebpFrames.Parsed parsed = WebpFrames.parse(input);
         if (parsed == null) throw new StickerException("Could not read animated sticker.");
         if (parsed.frames.size() > MAX_FRAMES) throw new StickerException("Animation has too many frames.");
+        addPhase("anim-in-" + parsed.frames.size(), 0);
 
-        if (isReusableAnimation(input, parsed) && validateFrames(input, cancellation)) {
+        if (isReusableAnimation(input, parsed)) {
             byte[] stripped = WebpWriter.replaceExif(input, null);
             if (stripped.length <= StickerContract.MAX_ANIMATED_WEBP_BYTES) {
                 WebpFrames.Parsed strippedParsed = WebpFrames.parse(stripped);
-                if (strippedParsed != null && isReusableAnimation(stripped, strippedParsed)
-                        && validateFrames(stripped, cancellation)) {
-                    validateOutput(stripped, cancellation);
-                    return stripped;
+                if (strippedParsed != null && isReusableAnimation(stripped, strippedParsed)) {
+                    try {
+                        // Validate the stripped output once (container + sampled frame decodes).
+                        validateOutput(stripped, cancellation);
+                        return new Converted(stripped, "webp", "anim-webp-reuse");
+                    } catch (StickerCancelledException cancelled) {
+                        throw cancelled;
+                    } catch (StickerException fallBackToEncode) {
+                        // Fall through to a full re-encode if stripping changed validity.
+                    }
                 }
             }
         }
 
+        // If every frame already covers the full 512 px canvas as a standalone image chunk,
+        // rebuild the container without decoding/re-encoding frame pixels (normalizes
+        // loop/durations, removes EXIF, and trims frames if the file is over the byte cap).
+        if (parsed.width == SIDE && parsed.height == SIDE && hasFullCanvasReplaceFrames(parsed)) {
+            try {
+                byte[] rebuilt = rebuildFullCanvasAnimation(input, parsed, cancellation);
+                return new Converted(rebuilt, "webp", "anim-webp-rewrite");
+            } catch (StickerCancelledException cancelled) {
+                throw cancelled;
+            } catch (StickerException tooLarge) {
+                // Fall through to re-encode with frame dropping/quality reduction.
+            }
+        }
+
         final int frameCount = parsed.frames.size();
+        final boolean direct = hasFullCanvasReplaceFrames(parsed);
         FrameSource source = new FrameSource() {
             @Override
             public int frameCount() {
@@ -239,22 +387,98 @@ final class StickerConverter {
 
             @Override
             public void render(StickerCancellation cancel, FrameConsumer consumer) throws Exception {
+                cancel.throwIfCancelled();
+                if (direct) {
+                    for (WebpFrames.FrameInfo frame : parsed.frames) {
+                        cancel.throwIfCancelled();
+                        Bitmap raw = WebpFrames.decodeFrame(input, frame);
+                        if (raw == null) throw new StickerException("Could not read animated sticker.");
+                        try {
+                            consumer.onFrame(raw, frame.durationMs);
+                        } finally {
+                            raw.recycle();
+                        }
+                    }
+                    return;
+                }
                 boolean ok = WebpFrames.replay(input, new WebpFrames.FrameCallback() {
                     @Override
                     public void onFrame(int index, int total, Bitmap screen, int durationMs) throws Exception {
                         cancel.throwIfCancelled();
-                        Bitmap fitted = fitToCanvas(screen);
-                        try {
-                            consumer.onFrame(fitted, durationMs);
-                        } finally {
-                            fitted.recycle();
-                        }
+                        // The replay screen is reused synchronously; encodeAnimated fits it
+                        // only for kept frames and encodes before this callback returns.
+                        consumer.onFrame(screen, durationMs);
                     }
                 });
                 if (!ok) throw new StickerException("Could not read animated sticker.");
             }
         };
-        return encodeAnimated(source, cancellation);
+        String path = "anim-encode-" + parsed.width + "x" + parsed.height
+                + (direct ? "-direct" : "-composite");
+        return new Converted(encodeAnimated(source, cancellation), "webp", path);
+    }
+
+    private static boolean hasFullCanvasReplaceFrames(WebpFrames.Parsed parsed) {
+        if (parsed == null || parsed.frames.size() < 2) return false;
+        int width = parsed.width;
+        int height = parsed.height;
+        for (WebpFrames.FrameInfo frame : parsed.frames) {
+            if (frame.x != 0 || frame.y != 0 || frame.w != width || frame.h != height
+                    || frame.blend) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static byte[] rebuildFullCanvasAnimation(byte[] input, WebpFrames.Parsed parsed,
+                                                     StickerCancellation cancellation)
+            throws StickerException, StickerCancelledException {
+        if (!hasFullCanvasReplaceFrames(parsed) || parsed.width != SIDE || parsed.height != SIDE
+                || parsed.frames.size() > MAX_FRAMES) {
+            throw new StickerException("Could not rebuild sticker animation.");
+        }
+        List<WebpWriter.Frame> frames = new ArrayList<>(parsed.frames.size());
+        for (WebpFrames.FrameInfo frame : parsed.frames) {
+            if (frame.dataLength <= 0 || frame.dataStart < 0
+                    || frame.dataStart + frame.dataLength > input.length) {
+                throw new StickerException("Could not rebuild sticker animation.");
+            }
+            byte[] data = new byte[frame.dataLength];
+            System.arraycopy(input, frame.dataStart, data, 0, frame.dataLength);
+            frames.add(new WebpWriter.Frame(data, Math.max(WebpWriter.MIN_FRAME_MS, frame.durationMs)));
+        }
+        // Trim compressed frames (merging durations) rather than re-encoding pixels when the
+        // original is simply over the 500 KB WhatsApp cap.
+        while (WebpWriter.assembledSize(frames) > StickerContract.MAX_ANIMATED_WEBP_BYTES
+                && frames.size() > 2) {
+            List<WebpWriter.Frame> reduced = new ArrayList<>((frames.size() + 1) / 2);
+            for (int i = 0; i < frames.size(); i++) {
+                WebpWriter.Frame frame = frames.get(i);
+                if ((i & 1) == 0) {
+                    reduced.add(new WebpWriter.Frame(frame.data, frame.durationMs));
+                } else {
+                    reduced.get(reduced.size() - 1).durationMs += frame.durationMs;
+                }
+            }
+            frames = reduced;
+        }
+        if (WebpWriter.assembledSize(frames) > StickerContract.MAX_ANIMATED_WEBP_BYTES) {
+            throw new StickerException("Sticker animation is too large.");
+        }
+        int[] durations = new int[frames.size()];
+        for (int i = 0; i < frames.size(); i++) durations[i] = frames.get(i).durationMs;
+        int[] legal = WebpWriter.legalDurations(durations);
+        for (int i = 0; i < frames.size(); i++) frames.get(i).durationMs = legal[i];
+        if (WebpWriter.assembledSize(frames) > StickerContract.MAX_ANIMATED_WEBP_BYTES) {
+            throw new StickerException("Sticker animation is too large.");
+        }
+        byte[] out = WebpWriter.assemble(SIDE, SIDE, frames, null);
+        if (out.length > StickerContract.MAX_ANIMATED_WEBP_BYTES) {
+            throw new StickerException("Sticker animation is too large.");
+        }
+        validateOutput(out, cancellation);
+        return out;
     }
 
     private static boolean isReusableAnimation(byte[] bytes, WebpFrames.Parsed parsed) {
@@ -296,11 +520,16 @@ final class StickerConverter {
         if (gif.frames.isEmpty()) throw new StickerException("Could not read sticker animation.");
         if (gif.frames.size() == 1) {
             GifFrame only = gif.frames.get(0);
-            Bitmap screen = Bitmap.createBitmap(gif.width, gif.height, Bitmap.Config.ARGB_8888);
-            screen.eraseColor(Color.TRANSPARENT);
-            drawGifFrame(screen, null, only);
-            Bitmap fitted = fitToCanvas(screen);
-            screen.recycle();
+            int[] pixels = new int[gif.width * gif.height];
+            drawGifFramePixels(pixels, gif.width, gif.height, only);
+            Bitmap logical = bitmapFromPixels(pixels, gif.width, gif.height);
+            Bitmap fitted;
+            if (gif.width == SIDE && gif.height == SIDE) {
+                fitted = logical;
+            } else {
+                fitted = fitToCanvas(logical);
+                logical.recycle();
+            }
             return convertStill(fitted, cancellation);
         }
         if (gif.frames.size() > MAX_FRAMES) throw new StickerException("Animation has too many frames.");
@@ -312,70 +541,67 @@ final class StickerConverter {
 
             @Override
             public void render(StickerCancellation cancel, FrameConsumer consumer) throws Exception {
-                Bitmap logical = Bitmap.createBitmap(gif.width, gif.height, Bitmap.Config.ARGB_8888);
-                logical.eraseColor(Color.TRANSPARENT);
-                Bitmap previous = null;
+                final int width = gif.width;
+                final int height = gif.height;
+                int[] logical = new int[width * height];
+                int[] previous = null;
                 GifFrame prior = null;
+                Bitmap rendered = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
                 try {
                     for (GifFrame frame : gif.frames) {
                         cancel.throwIfCancelled();
                         if (prior != null) {
                             if (prior.disposal == 2) {
-                                Canvas c = new Canvas(logical);
-                                Paint clear = new Paint();
-                                clear.setXfermode(new android.graphics.PorterDuffXfermode(
-                                        android.graphics.PorterDuff.Mode.CLEAR));
-                                c.drawRect(prior.x, prior.y,
-                                        prior.x + prior.w, prior.y + prior.h, clear);
+                                clearRect(logical, width, height,
+                                        prior.x, prior.y, prior.w, prior.h);
                             } else if (prior.disposal == 3 && previous != null) {
-                                Canvas c = new Canvas(logical);
-                                Paint replace = new Paint();
-                                replace.setXfermode(new android.graphics.PorterDuffXfermode(
-                                        android.graphics.PorterDuff.Mode.SRC));
-                                c.drawBitmap(previous, 0, 0, replace);
+                                System.arraycopy(previous, 0, logical, 0, logical.length);
                             }
                         }
-                        if (frame.disposal == 3) {
-                            if (previous != null) previous.recycle();
-                            previous = logical.copy(Bitmap.Config.ARGB_8888, false);
-                        }
-                        drawGifFrame(logical, null, frame);
-                        Bitmap fitted = fitToCanvas(logical);
-                        try {
-                            consumer.onFrame(fitted, Math.max(8, frame.delayMs));
-                        } finally {
-                            fitted.recycle();
-                        }
+                        if (frame.disposal == 3) previous = logical.clone();
+                        drawGifFramePixels(logical, width, height, frame);
+                        rendered.setPixels(logical, 0, width, 0, 0, width, height);
+                        consumer.onFrame(rendered, Math.max(8, frame.delayMs));
                         prior = frame;
                     }
                 } finally {
-                    if (previous != null) previous.recycle();
-                    logical.recycle();
+                    rendered.recycle();
                 }
             }
         };
         return encodeAnimated(source, cancellation);
     }
 
-    private static void drawGifFrame(Bitmap target, Bitmap unused, GifFrame frame) {
-        int[] pixels = new int[frame.w * frame.h];
-        for (int i = 0; i < pixels.length; i++) {
-            int index = frame.indices[i] & 0xff;
-            if (index == frame.transparentIndex) {
-                pixels[i] = 0;
-            } else {
-                int color = index < frame.palette.length ? frame.palette[index] : 0;
-                pixels[i] = 0xff000000 | (color & 0x00ffffff);
+    private static Bitmap bitmapFromPixels(int[] pixels, int width, int height) {
+        return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888);
+    }
+
+    private static void clearRect(int[] pixels, int width, int height,
+                                  int x, int y, int w, int h) {
+        int endY = Math.min(height, y + h);
+        int endX = Math.min(width, x + w);
+        for (int row = Math.max(0, y); row < endY; row++) {
+            int base = row * width;
+            for (int col = Math.max(0, x); col < endX; col++) {
+                pixels[base + col] = 0;
             }
         }
-        Bitmap patch = Bitmap.createBitmap(frame.w, frame.h, Bitmap.Config.ARGB_8888);
-        patch.setPixels(pixels, 0, frame.w, 0, 0, frame.w, frame.h);
-        Canvas canvas = new Canvas(target);
-        Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
-        paint.setXfermode(new android.graphics.PorterDuffXfermode(
-                android.graphics.PorterDuff.Mode.SRC_OVER));
-        canvas.drawBitmap(patch, frame.x, frame.y, paint);
-        patch.recycle();
+    }
+
+    private static void drawGifFramePixels(int[] logical, int width, int height, GifFrame frame) {
+        byte[] indices = frame.indices;
+        int[] palette = frame.palette;
+        int transparent = frame.transparentIndex;
+        int index = 0;
+        for (int row = frame.y; row < frame.y + frame.h; row++) {
+            int base = row * width + frame.x;
+            for (int col = 0; col < frame.w; col++, index++) {
+                int colorIndex = indices[index] & 0xff;
+                if (colorIndex == transparent) continue;
+                int color = colorIndex < palette.length ? palette[colorIndex] : 0;
+                logical[base + col] = 0xff000000 | (color & 0x00ffffff);
+            }
+        }
     }
 
     private static GifImage parseGif(byte[] data) throws StickerException {
@@ -631,37 +857,30 @@ final class StickerConverter {
 
                     @Override
                     public void render(StickerCancellation cancel, FrameConsumer consumer) throws Exception {
-                        Bitmap previous = null;
                         boolean produced = false;
-                        try {
-                            for (int i = 0; i < count; i++) {
-                                cancel.throwIfCancelled();
-                                long timeUs = count == 1 ? 0 : (durationUs * i) / count;
-                                Bitmap raw = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST);
-                                if (raw == null) {
-                                    raw = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
-                                }
-                                if (raw == null) {
-                                    raw = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
-                                }
-                                if (raw == null) continue;
-                                if (raw.getWidth() > MAX_SOURCE_SIDE || raw.getHeight() > MAX_SOURCE_SIDE) {
-                                    raw.recycle();
-                                    throw new StickerException("Sticker image is too large.");
-                                }
-                                Bitmap fitted = fitToCanvas(raw);
-                                raw.recycle();
-                                try {
-                                    produced = true;
-                                    consumer.onFrame(fitted, perFrameDuration);
-                                } finally {
-                                    fitted.recycle();
-                                }
+                        for (int i = 0; i < count; i++) {
+                            cancel.throwIfCancelled();
+                            long timeUs = count == 1 ? 0 : (durationUs * i) / count;
+                            Bitmap raw = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST);
+                            if (raw == null) {
+                                raw = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
                             }
-                            if (!produced) throw new StickerException("Could not read sticker animation.");
-                        } finally {
-                            if (previous != null) previous.recycle();
+                            if (raw == null) {
+                                raw = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                            }
+                            if (raw == null) continue;
+                            if (raw.getWidth() > MAX_SOURCE_SIDE || raw.getHeight() > MAX_SOURCE_SIDE) {
+                                raw.recycle();
+                                throw new StickerException("Sticker image is too large.");
+                            }
+                            try {
+                                produced = true;
+                                consumer.onFrame(raw, perFrameDuration);
+                            } finally {
+                                raw.recycle();
+                            }
                         }
+                        if (!produced) throw new StickerException("Could not read sticker animation.");
                     }
                 };
                 return encodeAnimated(source, cancellation);
@@ -688,108 +907,223 @@ final class StickerConverter {
 
     // ---- shared animation encoder ----
 
-    private static byte[] encodeAnimated(FrameSource source, StickerCancellation cancellation) throws Exception {
+    private static byte[] encodeAnimated(FrameSource source, StickerCancellation cancellation)
+            throws Exception {
         final int count = source.frameCount();
         if (count < 2) throw new StickerException("Could not read sticker animation.");
-        boolean sawFrames = false;
-        for (int attempt = 0; attempt < LADDER_QUALITY.length; attempt++) {
-            cancellation.throwIfCancelled();
-            final int quality = LADDER_QUALITY[attempt];
-            final int every = LADDER_EVERY[attempt];
-            final int[] kept = keptIndices(count, every);
-            final boolean[] keep = new boolean[count];
-            for (int index : kept) keep[index] = true;
-            final List<WebpWriter.Frame> frames = new ArrayList<>();
-            final int[] pendingDuration = new int[]{0};
-            final int[] frameIndex = new int[]{0};
-            final int[] totalDuration = new int[]{0};
-            final boolean[] attemptFailed = new boolean[]{false};
-            try {
-                source.render(cancellation, new FrameConsumer() {
-                    @Override
-                    public void onFrame(Bitmap frame, int durationMs) throws Exception {
-                        cancellation.throwIfCancelled();
-                        int index = frameIndex[0]++;
-                        if (index >= count) return;
-                        if (!keep[index]) {
-                            if (!frames.isEmpty()) {
-                                // Give a dropped frame's time to the frame shown immediately before it.
-                                WebpWriter.Frame previous = frames.get(frames.size() - 1);
-                                previous.durationMs += durationMs;
-                            } else {
-                                pendingDuration[0] += durationMs;
+        final int[] sampled = sampleIndices(count, MAX_KEPT_FRAMES);
+        final boolean[] keep = new boolean[count];
+        for (int index : sampled) keep[index] = true;
+        final boolean decimated = sampled.length < count;
+        final int[] frameIndex = new int[]{0};
+        final int[] qualityHolder = new int[]{ANIM_QUALITY};
+        final long[] totalDuration = new long[]{0};
+        final List<WebpWriter.Frame> frames = new ArrayList<>(sampled.length);
+        final FitBuffer fitBuffer = new FitBuffer();
+        long renderStart = SystemClock.elapsedRealtime();
+        try {
+            source.render(cancellation, new FrameConsumer() {
+                @Override
+                public void onFrame(Bitmap frame, int durationMs) throws Exception {
+                    cancellation.throwIfCancelled();
+                    int index = frameIndex[0]++;
+                    if (index >= count) return;
+                    totalDuration[0] += Math.max(0, durationMs);
+                    if (!keep[index]) return;
+                    int quality = qualityHolder[0];
+                    Bitmap fitted = fitBuffer.fit(frame);
+                    byte[] data = timedEncodeFrame(fitted, quality);
+                    if (index == 0) {
+                        long budget = StickerContract.MAX_ANIMATED_WEBP_BYTES * 9L / 10L;
+                        long projected = (12 + 18 + 14)
+                                + (long) sampled.length * (24 + data.length + (data.length & 1));
+                        if (projected > budget) {
+                            double ratio = (double) budget / (double) projected;
+                            int adjusted = (int) Math.floor(quality * Math.pow(ratio, 0.75));
+                            if (adjusted < 20) adjusted = 20;
+                            if (adjusted < quality) {
+                                qualityHolder[0] = adjusted;
+                                data = timedEncodeFrame(fitted, adjusted);
                             }
-                            return;
-                        }
-                        byte[] still = encodeWebp(frame, quality);
-                        byte[] data = WebpWriter.frameData(still);
-                        if (data == null) throw new StickerException("Could not encode sticker image.");
-                        int dur = Math.max(WebpWriter.MIN_FRAME_MS, durationMs + pendingDuration[0]);
-                        pendingDuration[0] = 0;
-                        WebpWriter.Frame item = new WebpWriter.Frame(data, dur);
-                        frames.add(item);
-                        totalDuration[0] += dur;
-                        int size = 12 + 18 + 14;
-                        for (WebpWriter.Frame f : frames) {
-                            size += 24 + f.data.length + (f.data.length & 1);
-                        }
-                        if (size > StickerContract.MAX_ANIMATED_WEBP_BYTES) {
-                            attemptFailed[0] = true;
-                            throw new StopPass();
                         }
                     }
-                });
-            } catch (StopPass stop) {
-                attemptFailed[0] = true;
-            } catch (StickerException error) {
-                if (attemptFailed[0]) continue;
-                throw error;
-            }
-            if (attemptFailed[0] || frameIndex[0] < count) continue;
-            if (frames.size() < 2) continue;
-            int total = 0;
-            int[] durations = new int[frames.size()];
+                    frames.add(new WebpWriter.Frame(data,
+                            Math.max(WebpWriter.MIN_FRAME_MS, durationMs)));
+                }
+            });
+        } finally {
+            fitBuffer.recycle();
+            addPhase("anim-render", SystemClock.elapsedRealtime() - renderStart);
+        }
+        if (frameIndex[0] < count) {
+            throw new StickerException("Could not read sticker animation.");
+        }
+        if (frames.size() < 2) throw new StickerException("Could not convert animated sticker.");
+
+        while (WebpWriter.assembledSize(frames) > StickerContract.MAX_ANIMATED_WEBP_BYTES
+                && frames.size() > 2) {
+            List<WebpWriter.Frame> reduced = new ArrayList<>((frames.size() + 1) / 2);
             for (int i = 0; i < frames.size(); i++) {
-                total += frames.get(i).durationMs;
-                durations[i] = frames.get(i).durationMs;
+                WebpWriter.Frame frame = frames.get(i);
+                if ((i & 1) == 0) {
+                    reduced.add(frame);
+                } else {
+                    reduced.get(reduced.size() - 1).durationMs += frame.durationMs;
+                }
             }
-            if (total <= 0) continue;
-            int[] legal = WebpWriter.legalDurations(durations);
-            for (int i = 0; i < frames.size(); i++) frames.get(i).durationMs = legal[i];
-            int size = 12 + 18 + 14;
-            for (WebpWriter.Frame f : frames) {
-                size += 24 + f.data.length + (f.data.length & 1);
-            }
-            if (size > StickerContract.MAX_ANIMATED_WEBP_BYTES) continue;
-            byte[] out = WebpWriter.assemble(SIDE, SIDE, frames, null);
-            if (out.length > StickerContract.MAX_ANIMATED_WEBP_BYTES) continue;
-            try {
-                validateOutput(out, cancellation);
-                sawFrames = true;
-                return out;
-            } catch (StickerException invalid) {
-                if (attempt + 1 < LADDER_QUALITY.length) continue;
-                throw invalid;
+            frames.clear();
+            frames.addAll(reduced);
+        }
+        if (decimated || frames.size() < sampled.length) {
+            // Uniform timing over the sampled key frames preserves the source loop length
+            // smoothly even when the source frame count is not divisible by the kept count.
+            long total = Math.max((long) frames.size() * WebpWriter.MIN_FRAME_MS, totalDuration[0]);
+            long base = total / frames.size();
+            long remainder = total - base * frames.size();
+            for (int i = 0; i < frames.size(); i++) {
+                long duration = base + (i < remainder ? 1 : 0);
+                frames.get(i).durationMs = (int) Math.min(WebpWriter.MAX_TOTAL_MS, duration);
             }
         }
-        throw new StickerException("Could not convert animated sticker.");
+        if (WebpWriter.assembledSize(frames) <= StickerContract.MAX_ANIMATED_WEBP_BYTES) {
+            try {
+                byte[] out = finishAnimation(frames, cancellation);
+                if (out != null) return out;
+            } catch (StickerException invalid) {
+                // Fall through to the conservative ladder below.
+            }
+        }
+        long fallbackStart = SystemClock.elapsedRealtime();
+        try {
+            return encodeAnimatedFallback(source, cancellation, count);
+        } finally {
+            addPhase("anim-fallback", SystemClock.elapsedRealtime() - fallbackStart);
+        }
     }
 
-    private static int[] keptIndices(int count, int every) {
-        if (every <= 1 || count <= 2) {
+    private static byte[] encodeFrameData(Bitmap frame, int quality) throws StickerException {
+        byte[] still = encodeWebp(frame, quality);
+        byte[] data = WebpWriter.frameData(still);
+        if (data == null) throw new StickerException("Could not encode sticker image.");
+        return data;
+    }
+
+    private static byte[] timedEncodeFrame(Bitmap frame, int quality) throws StickerException {
+        long start = SystemClock.elapsedRealtime();
+        try {
+            return encodeFrameData(frame, quality);
+        } finally {
+            addPhase("anim-encode", SystemClock.elapsedRealtime() - start);
+        }
+    }
+
+    private static byte[] finishAnimation(List<WebpWriter.Frame> frames,
+                                          StickerCancellation cancellation)
+            throws StickerException, StickerCancelledException {
+        long start = SystemClock.elapsedRealtime();
+        try {
+            if (frames.size() < 2) return null;
+            int[] durations = new int[frames.size()];
+            for (int i = 0; i < frames.size(); i++) durations[i] = frames.get(i).durationMs;
+            int[] legal = WebpWriter.legalDurations(durations);
+            for (int i = 0; i < frames.size(); i++) frames.get(i).durationMs = legal[i];
+            if (WebpWriter.assembledSize(frames) > StickerContract.MAX_ANIMATED_WEBP_BYTES) {
+                return null;
+            }
+            byte[] out = WebpWriter.assemble(SIDE, SIDE, frames, null);
+            if (out.length > StickerContract.MAX_ANIMATED_WEBP_BYTES) return null;
+            validateOutput(out, cancellation);
+            return out;
+        } finally {
+            addPhase("anim-finish", SystemClock.elapsedRealtime() - start);
+        }
+    }
+
+    private static byte[] encodeAnimatedFallback(FrameSource source, StickerCancellation cancellation,
+                                                 int count) throws Exception {
+        final FitBuffer fitBuffer = new FitBuffer();
+        try {
+            for (int attempt = 0; attempt < LADDER_QUALITY.length; attempt++) {
+                cancellation.throwIfCancelled();
+                final int quality = LADDER_QUALITY[attempt];
+                final int every = Math.max(1, LADDER_EVERY[attempt]);
+                int target = Math.min(MAX_KEPT_FRAMES, Math.max(2, (count + every - 1) / every));
+                final int[] kept = sampleIndices(count, target);
+                final boolean[] keep = new boolean[count];
+                for (int index : kept) keep[index] = true;
+                final List<WebpWriter.Frame> frames = new ArrayList<>();
+                final int[] pendingDuration = new int[]{0};
+                final int[] frameIndex = new int[]{0};
+                final boolean[] attemptFailed = new boolean[]{false};
+                try {
+                    source.render(cancellation, new FrameConsumer() {
+                        @Override
+                        public void onFrame(Bitmap frame, int durationMs) throws Exception {
+                            cancellation.throwIfCancelled();
+                            int index = frameIndex[0]++;
+                            if (index >= count) return;
+                            if (!keep[index]) {
+                                if (!frames.isEmpty()) {
+                                    WebpWriter.Frame previous = frames.get(frames.size() - 1);
+                                    previous.durationMs += durationMs;
+                                } else {
+                                    pendingDuration[0] += durationMs;
+                                }
+                                return;
+                            }
+                            Bitmap fitted = fitBuffer.fit(frame);
+                            byte[] still = encodeWebp(fitted, quality);
+                            byte[] data = WebpWriter.frameData(still);
+                            if (data == null) throw new StickerException("Could not encode sticker image.");
+                            int dur = Math.max(WebpWriter.MIN_FRAME_MS, durationMs + pendingDuration[0]);
+                            pendingDuration[0] = 0;
+                            frames.add(new WebpWriter.Frame(data, dur));
+                            int size = 12 + 18 + 14;
+                            for (WebpWriter.Frame f : frames) {
+                                size += 24 + f.data.length + (f.data.length & 1);
+                            }
+                            if (size > StickerContract.MAX_ANIMATED_WEBP_BYTES) {
+                                attemptFailed[0] = true;
+                                throw new StopPass();
+                            }
+                        }
+                    });
+                } catch (StopPass stop) {
+                    attemptFailed[0] = true;
+                } catch (StickerException error) {
+                    if (attemptFailed[0]) continue;
+                    throw error;
+                }
+                if (attemptFailed[0] || frameIndex[0] < count || frames.size() < 2) continue;
+                try {
+                    byte[] out = finishAnimation(frames, cancellation);
+                    if (out != null) return out;
+                } catch (StickerException invalid) {
+                    if (attempt + 1 < LADDER_QUALITY.length) continue;
+                    throw invalid;
+                }
+            }
+            throw new StickerException("Could not convert animated sticker.");
+        } finally {
+            fitBuffer.recycle();
+        }
+    }
+
+    private static int[] sampleIndices(int count, int maxKeep) {
+        if (count <= 2 || maxKeep >= count) {
             int[] all = new int[count];
             for (int i = 0; i < count; i++) all[i] = i;
             return all;
         }
-        int keepCount = Math.max(2, (count + every - 1) / every);
-        keepCount = Math.min(count, keepCount);
+        int keepCount = Math.max(2, Math.min(count, maxKeep));
         int[] result = new int[keepCount];
         for (int i = 0; i < keepCount; i++) {
-            result[i] = keepCount == 1 ? 0 : (i * (count - 1)) / (keepCount - 1);
+            result[i] = (int) (((long) i * (count - 1)) / (keepCount - 1));
         }
-        // Make sure the integer spacing stays strictly increasing.
         for (int i = 1; i < result.length; i++) {
-            if (result[i] <= result[i - 1]) result[i] = Math.min(count - 1, result[i - 1] + 1);
+            if (result[i] <= result[i - 1]) {
+                result[i] = Math.min(count - 1, result[i - 1] + 1);
+            }
         }
         return result;
     }
@@ -798,6 +1132,11 @@ final class StickerConverter {
 
     static void validateOutput(byte[] webp, StickerCancellation cancellation)
             throws StickerException, StickerCancelledException {
+        validateContainer(webp);
+        validateFrames(webp, cancellation);
+    }
+
+    private static WebpFrames.Parsed validateContainer(byte[] webp) throws StickerException {
         if (webp == null || webp.length == 0 || webp.length > StickerContract.MAX_ANIMATED_WEBP_BYTES) {
             throw new StickerException("Converted sticker is outside the size limit.");
         }
@@ -815,17 +1154,77 @@ final class StickerConverter {
         if (!parsed.hasAnim || !parsed.loopPresent || parsed.loopCount != 0) {
             throw new StickerException("Converted sticker does not loop forever.");
         }
-        validateFrames(webp, cancellation);
+        return parsed;
+    }
+
+    /**
+     * Static wrappers use the exact same compressed frame chunk twice. Verify both frames carry
+     * identical standalone chunks, then independently decode one copy: the second frame is by
+     * construction identically decodable without paying for a duplicate 512 px decode.
+     */
+    private static void validateDuplicateFrames(byte[] webp, StickerCancellation cancellation)
+            throws StickerException, StickerCancelledException {
+        WebpFrames.Parsed parsed = validateContainer(webp);
+        if (parsed.frames.size() != 2) {
+            validateFrames(webp, cancellation);
+            return;
+        }
+        WebpFrames.FrameInfo a = parsed.frames.get(0);
+        WebpFrames.FrameInfo b = parsed.frames.get(1);
+        boolean identical = a.w == b.w && a.h == b.h && a.x == b.x && a.y == b.y
+                && a.dataLength == b.dataLength && a.dataLength > 0
+                && a.dataStart >= 0 && b.dataStart >= 0
+                && a.dataStart + a.dataLength <= webp.length
+                && b.dataStart + b.dataLength <= webp.length;
+        if (identical) {
+            for (int i = 0; i < a.dataLength; i++) {
+                if (webp[a.dataStart + i] != webp[b.dataStart + i]) {
+                    identical = false;
+                    break;
+                }
+            }
+        }
+        if (!identical) {
+            validateFrames(webp, cancellation);
+            return;
+        }
+        if (cancellation != null) cancellation.throwIfCancelled();
+        long decodeStart = SystemClock.elapsedRealtime();
+        Bitmap bitmap = WebpFrames.decodeFrame(webp, a);
+        addPhase("validate-decode", SystemClock.elapsedRealtime() - decodeStart);
+        if (bitmap == null) {
+            throw new StickerException("Converted sticker frame could not be decoded.");
+        }
+        try {
+            if (bitmap.getWidth() < 1 || bitmap.getHeight() < 1) {
+                throw new StickerException("Converted sticker frame could not be decoded.");
+            }
+        } finally {
+            bitmap.recycle();
+        }
     }
 
     private static boolean validateFrames(byte[] webp, StickerCancellation cancellation)
             throws StickerException, StickerCancelledException {
         WebpFrames.Parsed parsed = WebpFrames.parse(webp);
         if (parsed == null || parsed.frames.isEmpty()) return false;
+        List<WebpFrames.FrameInfo> frames = parsed.frames;
+        int count = frames.size();
+        int[] sampleIndices;
+        if (count <= 4) {
+            sampleIndices = new int[count];
+            for (int i = 0; i < count; i++) sampleIndices[i] = i;
+        } else {
+            // Independently decode first, two interior, and last frames. Every frame is still
+            // structurally validated as a standalone chunk by WebpFrames.parse / WebpWriter.check.
+            sampleIndices = new int[]{0, count / 3, (count * 2) / 3, count - 1};
+        }
         int decoded = 0;
-        for (WebpFrames.FrameInfo frame : parsed.frames) {
+        for (int index : sampleIndices) {
             if (cancellation != null) cancellation.throwIfCancelled();
-            Bitmap bitmap = WebpFrames.decodeFrame(webp, frame);
+            long decodeStart = SystemClock.elapsedRealtime();
+            Bitmap bitmap = WebpFrames.decodeFrame(webp, frames.get(index));
+            addPhase("validate-decode", SystemClock.elapsedRealtime() - decodeStart);
             if (bitmap == null) {
                 throw new StickerException("Converted sticker frame could not be decoded.");
             }
@@ -848,21 +1247,31 @@ final class StickerConverter {
         Bitmap first = null;
         try {
             if (WebpFrames.isAnimated(webp)) {
-                final Bitmap[] holder = new Bitmap[1];
-                try {
-                    WebpFrames.replay(webp, new WebpFrames.FrameCallback() {
-                        @Override
-                        public void onFrame(int index, int total, Bitmap screen, int durationMs) {
-                            if (holder[0] == null) holder[0] = screen.copy(Bitmap.Config.ARGB_8888, false);
-                            throw new StopTray();
-                        }
-                    });
-                } catch (StopTray expected) {
-                    // The first composited frame is in the holder.
-                } catch (Throwable ignored) {
-                    // Fall through to the direct decoder below.
+                WebpFrames.Parsed parsed = WebpFrames.parse(webp);
+                if (parsed != null && !parsed.frames.isEmpty()) {
+                    WebpFrames.FrameInfo frame = parsed.frames.get(0);
+                    if (frame.x == 0 && frame.y == 0
+                            && frame.w == parsed.width && frame.h == parsed.height) {
+                        first = WebpFrames.decodeFrame(webp, frame);
+                    }
                 }
-                first = holder[0];
+                if (first == null) {
+                    final Bitmap[] holder = new Bitmap[1];
+                    try {
+                        WebpFrames.replay(webp, new WebpFrames.FrameCallback() {
+                            @Override
+                            public void onFrame(int index, int total, Bitmap screen, int durationMs) {
+                                if (holder[0] == null) holder[0] = screen.copy(Bitmap.Config.ARGB_8888, false);
+                                throw new StopTray();
+                            }
+                        });
+                    } catch (StopTray expected) {
+                        // The first composited frame is in the holder.
+                    } catch (Throwable ignored) {
+                        // Fall through to the direct decoder below.
+                    }
+                    first = holder[0];
+                }
             }
             if (first == null) {
                 first = BitmapFactory.decodeByteArray(webp, 0, webp.length);
