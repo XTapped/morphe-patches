@@ -40,7 +40,6 @@ final class StickerConverter {
 
     private static final int[] STATIC_QUALITIES = {80, 72, 64, 56, 48, 40, 32, 24, 16, 10, 1};
     private static final int ANIM_QUALITY = 65;
-    private static final int MAX_KEPT_FRAMES = 8;
     private static final int[] LADDER_QUALITY = {65, 58, 50, 42, 35, 28, 20, 58, 48, 38, 48, 38, 28, 38, 28, 18, 20, 12};
     private static final int[] LADDER_EVERY = {1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 6, 6, 8};
     private static final Paint FIT_PAINT = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
@@ -911,14 +910,11 @@ final class StickerConverter {
             throws Exception {
         final int count = source.frameCount();
         if (count < 2) throw new StickerException("Could not read sticker animation.");
-        final int[] sampled = sampleIndices(count, MAX_KEPT_FRAMES);
-        final boolean[] keep = new boolean[count];
-        for (int index : sampled) keep[index] = true;
-        final boolean decimated = sampled.length < count;
         final int[] frameIndex = new int[]{0};
         final int[] qualityHolder = new int[]{ANIM_QUALITY};
+        final boolean[][] keepHolder = new boolean[][]{null};
         final long[] totalDuration = new long[]{0};
-        final List<WebpWriter.Frame> frames = new ArrayList<>(sampled.length);
+        final List<WebpWriter.Frame> frames = new ArrayList<>();
         final FitBuffer fitBuffer = new FitBuffer();
         long renderStart = SystemClock.elapsedRealtime();
         try {
@@ -929,14 +925,21 @@ final class StickerConverter {
                     int index = frameIndex[0]++;
                     if (index >= count) return;
                     totalDuration[0] += Math.max(0, durationMs);
-                    if (!keep[index]) return;
-                    int quality = qualityHolder[0];
-                    Bitmap fitted = fitBuffer.fit(frame);
-                    byte[] data = timedEncodeFrame(fitted, quality);
                     if (index == 0) {
+                        int quality = ANIM_QUALITY;
+                        Bitmap fitted = fitBuffer.fit(frame);
+                        byte[] data = timedEncodeFrame(fitted, quality);
                         long budget = StickerContract.MAX_ANIMATED_WEBP_BYTES * 9L / 10L;
+                        int every = 1;
+                        int keptCount = count;
                         long projected = (12 + 18 + 14)
-                                + (long) sampled.length * (24 + data.length + (data.length & 1));
+                                + (long) keptCount * (24 + data.length + (data.length & 1));
+                        while (projected > budget && every < count - 1) {
+                            every++;
+                            keptCount = Math.min(count, Math.max(2, (count + every - 1) / every));
+                            projected = (12 + 18 + 14)
+                                    + (long) keptCount * (24 + data.length + (data.length & 1));
+                        }
                         if (projected > budget) {
                             double ratio = (double) budget / (double) projected;
                             int adjusted = (int) Math.floor(quality * Math.pow(ratio, 0.75));
@@ -946,7 +949,18 @@ final class StickerConverter {
                                 data = timedEncodeFrame(fitted, adjusted);
                             }
                         }
+                        int[] kept = sampleIndices(count, Math.min(count, Math.max(2, keptCount)));
+                        boolean[] keep = new boolean[count];
+                        for (int keptIndex : kept) keep[keptIndex] = true;
+                        keepHolder[0] = keep;
+                        frames.add(new WebpWriter.Frame(data,
+                                Math.max(WebpWriter.MIN_FRAME_MS, durationMs)));
+                        return;
                     }
+                    boolean[] keep = keepHolder[0];
+                    if (keep == null || !keep[index]) return;
+                    Bitmap fitted = fitBuffer.fit(frame);
+                    byte[] data = timedEncodeFrame(fitted, qualityHolder[0]);
                     frames.add(new WebpWriter.Frame(data,
                             Math.max(WebpWriter.MIN_FRAME_MS, durationMs)));
                 }
@@ -974,9 +988,9 @@ final class StickerConverter {
             frames.clear();
             frames.addAll(reduced);
         }
-        if (decimated || frames.size() < sampled.length) {
-            // Uniform timing over the sampled key frames preserves the source loop length
-            // smoothly even when the source frame count is not divisible by the kept count.
+        if (frames.size() < count) {
+            // Uniform timing over sampled key frames preserves the source loop length smoothly
+            // even when the source frame count is not divisible by the kept count or size trimming.
             long total = Math.max((long) frames.size() * WebpWriter.MIN_FRAME_MS, totalDuration[0]);
             long base = total / frames.size();
             long remainder = total - base * frames.size();
@@ -1047,7 +1061,7 @@ final class StickerConverter {
                 cancellation.throwIfCancelled();
                 final int quality = LADDER_QUALITY[attempt];
                 final int every = Math.max(1, LADDER_EVERY[attempt]);
-                int target = Math.min(MAX_KEPT_FRAMES, Math.max(2, (count + every - 1) / every));
+                int target = Math.min(count, Math.max(2, (count + every - 1) / every));
                 final int[] kept = sampleIndices(count, target);
                 final boolean[] keep = new boolean[count];
                 for (int index : kept) keep[index] = true;
