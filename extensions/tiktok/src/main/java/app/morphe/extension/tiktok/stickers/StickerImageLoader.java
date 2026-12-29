@@ -112,7 +112,9 @@ final class StickerImageLoader {
                     throw new StickerException("Timed out loading sticker image.");
                 }
                 try {
-                    Thread.sleep(25);
+                    // Fresco completes asynchronously; poll finely so parallel fetches do not
+                    // lose tens of milliseconds per sticker to polling granularity.
+                    Thread.sleep(5);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     throw new StickerCancelledException();
@@ -150,7 +152,9 @@ final class StickerImageLoader {
             }
             return bytes;
         } finally {
-            closeQuietly(memory, "close");
+            // Never close the PooledByteBuffer object directly: Fresco's EncodedImage and
+            // disk-cache writer share it through CloseableReference refcounts. Close only our
+            // reference; closing the underlying buffer here crashes Fresco's background thread.
             closeQuietly(reference, "close");
             if (!sourceClosed) closeQuietly(source, "close");
         }

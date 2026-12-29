@@ -115,6 +115,8 @@ public class StickersSubpageActivity extends Activity {
 
         setContentView(root);
         root.requestApplyInsets();
+        StickersTheme.applySystemBars(this);
+        root.post(() -> StickersTheme.applySystemBars(this));
     }
 
     private View createFallbackHeader() {
@@ -143,6 +145,7 @@ public class StickersSubpageActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        StickersTheme.applySystemBars(this);
         refreshPacksForCurrentAccount();
     }
 

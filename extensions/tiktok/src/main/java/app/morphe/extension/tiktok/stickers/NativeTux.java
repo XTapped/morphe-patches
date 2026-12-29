@@ -31,20 +31,78 @@ final class NativeTux {
 
         Class<?> actionsClass = Class.forName("X.0BZx");
         Object actions = actionsClass.getDeclaredConstructor().newInstance();
-        try {
-            Class<?> helper = Class.forName("X.0kLi");
-            Method configure = helper.getMethod(
-                    "LIZ", actionsClass, String.class, Activity.class);
-            configure.invoke(null, actions, title, activity);
-        } catch (Throwable throwable) {
-            Log.w(TAG, "Native nav helper unavailable", throwable);
-            throw throwable;
-        }
+
+        // Build the back action directly instead of using X.0kLi.LIZ: its content-description
+        // string resource (0x7f110c36) is absent from the shipped resource table and makes
+        // TuxNavBar throw Resources.NotFoundException.
+        Class<?> actionClass = Class.forName("X.0KOZ");
+        Object backAction = actionClass.getDeclaredConstructor().newInstance();
+        actionClass.getMethod("LIZLLL").invoke(backAction);
+        setField(backAction, "LIZJ", 0x7f0101ce); // raw/icon_arrow_left_ltr
+        setField(backAction, "LJII", Integer.valueOf(0x7f111d2f)); // string/exb = "Back"
+        Class<?> function0Class = Class.forName("kotlin.jvm.functions.Function0");
+        actionClass.getMethod("LIZJ", function0Class).invoke(
+                backAction, createFunction0(activity::onBackPressed));
+
+        Class<?> baseActionClass = Class.forName("X.0JxD");
+        Object actionArray = java.lang.reflect.Array.newInstance(baseActionClass, 1);
+        java.lang.reflect.Array.set(actionArray, 0, backAction);
+        actionsClass.getMethod("LJ", actionArray.getClass()).invoke(actions, actionArray);
+
+        Class<?> titleClass = Class.forName("X.0JxX");
+        Object titleItem = titleClass.getDeclaredConstructor().newInstance();
+        setField(titleItem, "LIZJ", title);
+        setField(actions, "LIZJ", titleItem);
+        setField(actions, "LIZLLL", Boolean.TRUE);
+
         navClass.getMethod("setNavActions", actionsClass).invoke(nav, actions);
         navClass.getMethod("setNavBackground", int.class).invoke(nav, StickersTheme.pageBackground(activity));
         // Native settings subpages hide the nav divider.
         navClass.getMethod("LJIIZILJ", boolean.class).invoke(nav, false);
         return nav;
+    }
+
+    private static void setField(Object target, String name, Object value) throws Exception {
+        Class<?> type = target.getClass();
+        while (type != null) {
+            try {
+                java.lang.reflect.Field field = type.getDeclaredField(name);
+                field.setAccessible(true);
+                field.set(target, value);
+                return;
+            } catch (NoSuchFieldException missing) {
+                type = type.getSuperclass();
+            }
+        }
+        throw new NoSuchFieldException(name);
+    }
+
+    private static Object createFunction0(final Runnable callback) throws Exception {
+        Class<?> function0 = Class.forName("kotlin.jvm.functions.Function0");
+        final Object unit = kotlinUnit();
+        return Proxy.newProxyInstance(
+                function0.getClassLoader(), new Class<?>[]{function0},
+                new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        if (method.getDeclaringClass() == Object.class) {
+                            switch (method.getName()) {
+                                case "equals":
+                                    return args != null && args.length == 1 && proxy == args[0];
+                                case "hashCode":
+                                    return System.identityHashCode(proxy);
+                                default:
+                                    return "StickerNavBackClick";
+                            }
+                        }
+                        if ("invoke".equals(method.getName())
+                                && (args == null || args.length == 0)) {
+                            if (callback != null) callback.run();
+                            return unit;
+                        }
+                        return null;
+                    }
+                });
     }
 
     static TextView createPrimaryButton(Context context, String label) {

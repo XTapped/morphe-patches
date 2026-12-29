@@ -2,8 +2,11 @@ package app.morphe.extension.tiktok.stickers;
 
 import android.app.Activity;
 import android.content.Context;
+import android.os.Build;
 import android.util.Log;
 import android.util.TypedValue;
+import android.view.View;
+import android.view.WindowInsetsController;
 
 /** Applies TikTok's native settings theme and resolves theme attributes safely. */
 final class StickersTheme {
@@ -77,13 +80,38 @@ final class StickersTheme {
         return pageBackground(context);
     }
 
-    static int textColor(Context context) {
-        int background = pageBackground(context);
+    static void applySystemBars(Activity activity) {
+        if (activity == null || activity.getWindow() == null) return;
+        boolean light = isLight(pageBackground(activity));
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = activity.getWindow().getInsetsController();
+            if (controller != null) {
+                int appearance = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                controller.setSystemBarsAppearance(light ? appearance : 0, appearance);
+            }
+            return;
+        }
+        View decor = activity.getWindow().getDecorView();
+        int flags = decor.getSystemUiVisibility();
+        int lightFlags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+        if (Build.VERSION.SDK_INT >= 26) {
+            lightFlags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        }
+        if (light) flags |= lightFlags;
+        else flags &= ~lightFlags;
+        decor.setSystemUiVisibility(flags);
+    }
+
+    private static boolean isLight(int background) {
         int r = (background >> 16) & 0xff;
         int g = (background >> 8) & 0xff;
         int b = background & 0xff;
-        int luminance = (r * 299 + g * 587 + b * 114) / 1000;
-        return luminance > 140 ? 0xff161823 : 0xffffffff;
+        return ((r * 299 + g * 587 + b * 114) / 1000) > 140;
+    }
+
+    static int textColor(Context context) {
+        return isLight(pageBackground(context)) ? 0xff161823 : 0xffffffff;
     }
 
     static int secondaryTextColor(Context context) {
