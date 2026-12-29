@@ -3,6 +3,7 @@ package app.morphe.extension.tiktok.stickers;
 import android.app.Activity;
 import android.content.Context;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -12,11 +13,14 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 
 /** Small reflective factory for TikTok's native Tux widgets. */
 final class NativeTux {
     private static final String TAG = "MorpheStickers";
+    private static final int ICON_CHEVRON_RIGHT = 0x7f0103d5;
 
     private NativeTux() {}
 
@@ -37,7 +41,8 @@ final class NativeTux {
             throw throwable;
         }
         navClass.getMethod("setNavActions", actionsClass).invoke(nav, actions);
-        navClass.getMethod("setNavBackground", int.class).invoke(nav, 0);
+        navClass.getMethod("setNavBackground", int.class).invoke(nav, StickersTheme.pageBackground(activity));
+        // Native settings subpages hide the nav divider.
         navClass.getMethod("LJIIZILJ", boolean.class).invoke(nav, false);
         return nav;
     }
@@ -47,7 +52,7 @@ final class NativeTux {
             Class<?> buttonClass = Class.forName("com.bytedance.tux.button.TuxButton");
             Constructor<?> constructor = buttonClass.getConstructor(Context.class);
             Object button = constructor.newInstance(context);
-            buttonClass.getMethod("setButtonSize", int.class).invoke(button, 3); // large
+            buttonClass.getMethod("setButtonSize", int.class).invoke(button, 2); // large
             buttonClass.getMethod("setButtonVariant", int.class).invoke(button, 0); // primary
             TextView text = (TextView) button;
             text.setText(label);
@@ -57,6 +62,12 @@ final class NativeTux {
             text.setGravity(Gravity.CENTER);
             text.setSingleLine(false);
             text.setPaddingRelative(dp(context, 16), 0, dp(context, 16), 0);
+            try {
+                // The style owns size/color; this only keeps the exact label readable at 200% scale.
+                text.setIncludeFontPadding(false);
+            } catch (Throwable ignored) {
+                // Keep default font padding.
+            }
             return text;
         } catch (Throwable throwable) {
             Log.w(TAG, "Falling back to framework primary button", throwable);
@@ -76,14 +87,120 @@ final class NativeTux {
         }
     }
 
-    static LinearLayout createPackRow(Context context, String title, String subtitle, View.OnClickListener click) {
+    static LinearLayout createRoundedCard(Context context) {
+        LinearLayout card = new LinearLayout(context);
+        card.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable background = new GradientDrawable();
+        background.setShape(GradientDrawable.RECTANGLE);
+        background.setColor(StickersTheme.cardBackground(context));
+        background.setCornerRadius(dp(context, 12));
+        background.setStroke(Math.max(1, dp(context, 1)),
+                0x22000000 | (StickersTheme.secondaryTextColor(context) & 0x00ffffff));
+        card.setBackground(background);
+        card.setClipToOutline(true);
+        card.setPadding(0, dp(context, 2), 0, dp(context, 2));
+        return card;
+    }
+
+    static View createPackRow(Context context, String title, String subtitle, boolean last,
+                              final Runnable click) {
+        try {
+            Class<?> cellClass = Class.forName("X.03NF");
+            Constructor<?> constructor = cellClass.getConstructor(Context.class, android.util.AttributeSet.class);
+            Object cell = constructor.newInstance(context, null);
+            cellClass.getMethod("setTitle", CharSequence.class).invoke(cell, title);
+            cellClass.getMethod("setSubtitle", CharSequence.class).invoke(cell, subtitle);
+            cellClass.getMethod("setWithSeparator", boolean.class).invoke(cell, !last);
+            try {
+                Class<?> accessoryFactoryClass = Class.forName("X.0r14");
+                Object factory = accessoryFactoryClass.getField("LIZIZ").get(null);
+                Object accessory = accessoryFactoryClass
+                        .getMethod("LIZ", Context.class, android.util.AttributeSet.class)
+                        .invoke(factory, context, null);
+                Object iconView = ReflectUtil.readField(accessory, "LIZLLL");
+                if (iconView != null) {
+                    try {
+                        iconView.getClass().getMethod("setIconRes", int.class)
+                                .invoke(iconView, ICON_CHEVRON_RIGHT);
+                    } catch (Throwable ignored) {
+                        // Native default tint still applies if the icon cannot be replaced.
+                    }
+                    try {
+                        iconView.getClass().getMethod("setTintColor", int.class)
+                                .invoke(iconView, StickersTheme.secondaryTextColor(context));
+                    } catch (Throwable ignored) {
+                        // Keep the Tux default tint.
+                    }
+                }
+                cellClass.getMethod("setAccessory", Class.forName("X.0r19"))
+                        .invoke(cell, accessory);
+            } catch (Throwable ignored) {
+                // The row still works if the native accessory is unavailable.
+            }
+            setFunction1ClickListener(cellClass, cell, click);
+            return (View) cell;
+        } catch (Throwable throwable) {
+            Log.w(TAG, "Falling back to framework pack row", throwable);
+            return createFallbackPackRow(context, title, subtitle, click);
+        }
+    }
+
+    private static void setFunction1ClickListener(Class<?> cellClass, Object cell,
+                                                   final Runnable click) throws Exception {
+        Class<?> function1 = Class.forName("kotlin.jvm.functions.Function1");
+        final Object unit = kotlinUnit();
+        Object listener = Proxy.newProxyInstance(
+                function1.getClassLoader(), new Class<?>[]{function1},
+                new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        if (method.getDeclaringClass() == Object.class) {
+                            switch (method.getName()) {
+                                case "equals":
+                                    return args != null && args.length == 1 && proxy == args[0];
+                                case "hashCode":
+                                    return System.identityHashCode(proxy);
+                                default:
+                                    return "StickerPackRowClick";
+                            }
+                        }
+                        if ("invoke".equals(method.getName())) {
+                            if (click != null) click.run();
+                            return unit;
+                        }
+                        return null;
+                    }
+                });
+        cellClass.getMethod("setOnClickListener", function1).invoke(cell, listener);
+    }
+
+    private static Object kotlinUnit() {
+        try {
+            Class<?> unitClass = Class.forName("kotlin.Unit");
+            for (java.lang.reflect.Field field : unitClass.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(field.getModifiers())
+                        && field.getType() == unitClass) {
+                    field.setAccessible(true);
+                    return field.get(null);
+                }
+            }
+        } catch (Throwable ignored) {
+            // Returning null is still safe for a Unit-returning callback.
+        }
+        return null;
+    }
+
+    private static LinearLayout createFallbackPackRow(Context context, String title, String subtitle,
+                                                      final Runnable click) {
         LinearLayout row = new LinearLayout(context);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setClickable(true);
         row.setFocusable(true);
         row.setPaddingRelative(dp(context, 16), dp(context, 14), dp(context, 16), dp(context, 14));
-        row.setOnClickListener(click);
+        row.setOnClickListener(view -> {
+            if (click != null) click.run();
+        });
 
         LinearLayout textColumn = new LinearLayout(context);
         textColumn.setOrientation(LinearLayout.VERTICAL);
@@ -113,7 +230,7 @@ final class NativeTux {
         TextView view = new TextView(context);
         view.setText(value);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
-        view.setTextColor(StickersTheme.pageBackground(context) == 0xffffffff ? 0xff161823 : 0xffffffff);
+        view.setTextColor(StickersTheme.textColor(context));
         if (bold) view.setTypeface(Typeface.DEFAULT_BOLD);
         return view;
     }

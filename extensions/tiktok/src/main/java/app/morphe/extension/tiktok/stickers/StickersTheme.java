@@ -31,11 +31,12 @@ final class StickersTheme {
                 Integer overlay = (Integer) resolveAttr.invoke(null, ATTR_OVERLAY_MODE, activity);
                 Integer contrast = (Integer) resolveAttr.invoke(null, ATTR_CONTRAST_MODE, activity);
                 boolean alt = overlay != null && overlay == -1;
-                boolean contrastOn = contrast == null || contrast != 0;
+                // Matches AdPersonalizationActivity.setTheme's exact attribute/style mapping.
+                boolean useCustomPolarity = contrast == null || contrast == 0;
                 activity.getTheme().applyStyle(
                         alt ? STYLE_OVERLAY_ACCENT_ALT : STYLE_OVERLAY_ACCENT, true);
                 activity.getTheme().applyStyle(
-                        contrastOn ? STYLE_OVERLAY_CONTRAST_ON : STYLE_OVERLAY_CONTRAST_OFF, true);
+                        useCustomPolarity ? STYLE_OVERLAY_CONTRAST_ON : STYLE_OVERLAY_CONTRAST_OFF, true);
             }
         } catch (Throwable throwable) {
             Log.w(TAG, "Could not apply TikTok accent overlays", throwable);
@@ -65,5 +66,33 @@ final class StickersTheme {
             return value.data;
         }
         return 0xffffffff;
+    }
+
+    static int cardBackground(Context context) {
+        TypedValue value = new TypedValue();
+        if (context.getTheme().resolveAttribute(android.R.attr.colorBackground, value, true)) {
+            if (value.resourceId != 0) return context.getColor(value.resourceId);
+            if (value.data != 0) return value.data;
+        }
+        return pageBackground(context);
+    }
+
+    static int textColor(Context context) {
+        int background = pageBackground(context);
+        int r = (background >> 16) & 0xff;
+        int g = (background >> 8) & 0xff;
+        int b = background & 0xff;
+        int luminance = (r * 299 + g * 587 + b * 114) / 1000;
+        return luminance > 140 ? 0xff161823 : 0xffffffff;
+    }
+
+    static int secondaryTextColor(Context context) {
+        TypedValue value = new TypedValue();
+        if (context.getTheme().resolveAttribute(android.R.attr.textColorSecondary, value, true)) {
+            if (value.resourceId != 0) return context.getColor(value.resourceId);
+            if (value.data != 0) return value.data;
+        }
+        int color = textColor(context);
+        return (color & 0x00ffffff) | 0xb3000000;
     }
 }
