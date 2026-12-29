@@ -20,6 +20,10 @@ private const val TIKTOK_VERSION = "48.4.2"
 private const val TIKTOK_VERSION_CODE = 2024804020
 private const val SUBPAGE_ACTIVITY =
     "app.morphe.extension.tiktok.stickers.StickersSubpageActivity"
+private const val STICKER_PROVIDER =
+    "app.morphe.extension.tiktok.stickers.StickerContentProvider"
+private const val STICKER_AUTHORITY = "$TIKTOK_PACKAGE.stickercontentprovider"
+private const val WHATSAPP_PACKAGE = "com.whatsapp"
 
 private val TIKTOK_COMPATIBILITY = Compatibility(
     name = "TikTok",
@@ -61,7 +65,8 @@ private object SettingsRowDispatcherFingerprint : Fingerprint(
 private val stickersResourcesPatch = resourcePatch {
     execute {
         resourceXml("AndroidManifest.xml").use { manifest ->
-            val application = manifest.elements("application").firstOrNull()
+            val root = manifest.root
+            val application = root.elements("application").firstOrNull()
                 ?: throw PatchException("TikTok manifest has no <application> element")
 
             val alreadyDeclared = application.elements("activity").any {
@@ -71,6 +76,7 @@ private val stickersResourcesPatch = resourcePatch {
                 application.appendChild("activity") {
                     setAttribute("android:name", SUBPAGE_ACTIVITY)
                     setAttribute("android:exported", "false")
+                    setAttribute("android:launchMode", "singleTop")
                     setAttribute("android:theme", "@style/zf")
                     setAttribute(
                         "android:configChanges",
@@ -83,6 +89,38 @@ private val stickersResourcesPatch = resourcePatch {
                             "android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY"
                         )
                         setAttribute("android:value", "true")
+                    }
+                }
+            }
+
+            val existingProvider = application.elements("provider").firstOrNull {
+                it.attribute("android:name") == STICKER_PROVIDER ||
+                    it.attribute("android:authorities") == STICKER_AUTHORITY
+            }
+            if (existingProvider == null) {
+                application.appendChild("provider") {
+                    setAttribute("android:name", STICKER_PROVIDER)
+                    setAttribute("android:authorities", STICKER_AUTHORITY)
+                    setAttribute("android:enabled", "true")
+                    setAttribute("android:exported", "true")
+                    setAttribute("android:readPermission", "com.whatsapp.sticker.READ")
+                }
+            }
+
+            val queries = root.elements("queries").firstOrNull()
+            if (queries != null) {
+                val present = queries.elements("package").any {
+                    it.attribute("android:name") == WHATSAPP_PACKAGE
+                }
+                if (!present) {
+                    queries.appendChild("package") {
+                        setAttribute("android:name", WHATSAPP_PACKAGE)
+                    }
+                }
+            } else {
+                root.insertChild(application.index, "queries") {
+                    appendChild("package") {
+                        setAttribute("android:name", WHATSAPP_PACKAGE)
                     }
                 }
             }
