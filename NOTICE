@@ -64,8 +64,10 @@ The original file's copyright notice, PR references, and ReVanced origin commit
 are preserved in the adapted source file.
 
 Modifications for Paisa: removed YouTube-specific entries and hooks, added the
-Paisa/MicroG 8 action and Google ID credential-type mappings, and added the
-Paisa Google Play Services availability hook.
+Paisa/MicroG 8 action and Google ID credential-type mappings, added the
+Paisa Google Play Services availability hook, and cleared Paisa's
+system-credential-provider requirement so user-installed MicroG can provide
+Google ID credentials.
 
 Morphe NOTICE
 

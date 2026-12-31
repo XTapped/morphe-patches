@@ -13,13 +13,16 @@
  * See the included NOTICE file for GPLv3 Section 7 terms that apply to Morphe contributions.
  *
  * Modified for Paisa in XTapped Patches: trimmed YouTube-specific hooks/tables, added
- * Paisa/MicroG 8 action and credential-type mappings, and added the Paisa availability hook.
+ * Paisa/MicroG 8 action and credential-type mappings, added the Paisa availability hook,
+ * and cleared Paisa's system-credential-provider requirement for MicroG.
  */
 
 package com.github.xtapped.patches.paisa
 
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.StringComparisonType
+import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
+import app.morphe.patcher.methodCall
 import app.morphe.patcher.patch.ApkFileType
 import app.morphe.patcher.patch.AppTarget
 import app.morphe.patcher.patch.Compatibility
@@ -28,6 +31,7 @@ import app.morphe.patcher.patch.patch
 import app.morphe.patcher.patch.replaceStrings
 import app.morphe.patcher.patch.resourceXml
 import app.morphe.patcher.string
+import app.morphe.patcher.util.registersUsed
 import app.morphe.patcher.util.returnEarly
 
 private const val PAISA_PACKAGE = "dev.hemanths.paisa"
@@ -352,6 +356,17 @@ private object PlayServicesAvailabilityFingerprint : Fingerprint(
     parameters = listOf("Landroid/content/Context;", "I")
 )
 
+// Paisa's Android 14 Credential Manager provider wrapper forces requests to use a system
+// credential provider. MicroG is a user-installed credential provider, so clear that flag.
+private object NonSystemCredentialProviderFingerprint : Fingerprint(
+    filters = listOf(
+        methodCall(
+            smali = "Landroid/credentials/CredentialOption\$Builder;->" +
+                "setIsSystemProviderRequired(Z)Landroid/credentials/CredentialOption\$Builder;"
+        )
+    )
+)
+
 @Suppress("unused")
 val gmsCoreSupportPatch = patch(
     name = "GmsCore Support",
@@ -381,6 +396,17 @@ val gmsCoreSupportPatch = patch(
             )
         }
         val availabilityMethod = availabilityMatches.single().method
+
+        val credentialProviderMatches = NonSystemCredentialProviderFingerprint.matchAll()
+        if (credentialProviderMatches.size != 1) {
+            throw PatchException(
+                "Expected exactly one system-credential-provider call, found ${credentialProviderMatches.size}"
+            )
+        }
+        val credentialProviderMatch = credentialProviderMatches.single()
+        val setSystemProviderCall = credentialProviderMatch.instructionMatches.single()
+        val systemProviderFlagRegister = setSystemProviderCall.instruction.registersUsed.getOrNull(1)
+            ?: throw PatchException("Unable to find the boolean register of setIsSystemProviderRequired")
 
         resourceXml("AndroidManifest.xml").use { manifest ->
             val root = manifest.root
@@ -442,6 +468,11 @@ val gmsCoreSupportPatch = patch(
             contentUriMappings.firstOrNull { (from, _) -> value.startsWith(from) }
                 ?.let { (from, to) -> to + value.removePrefix(from) }
         }
+
+        credentialProviderMatch.method.addInstruction(
+            setSystemProviderCall.index,
+            "const/4 v$systemProviderFlagRegister, 0x0"
+        )
 
         availabilityMethod.returnEarly(0)
     }
