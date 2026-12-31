@@ -370,7 +370,8 @@ private object NonSystemCredentialProviderFingerprint : Fingerprint(
 @Suppress("unused")
 val gmsCoreSupportPatch = patch(
     name = "GmsCore Support",
-    description = "Restores Google Drive backup functionality. Requires microG.",
+    description = "Restores Google Drive backup functionality. Requires Morphe MicroG 8. " +
+        "On Android 14+, enable \"Sign in with Google via MicroG\"",
     default = true
 ) {
     compatibleWith(PAISA_COMPATIBILITY)
